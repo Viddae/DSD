@@ -4,7 +4,7 @@ import time
 import os
 
 # 1. Establish serial communication with Arduino
-ser = serial.Serial('COM3', 9600, timeout=1)
+ser = serial.Serial('COM6', 9600, timeout=1)
 
 # Wait for Arduino reset
 time.sleep(2)
@@ -39,9 +39,9 @@ try:
 
             line1 = ser.readline().decode('utf-8').strip()
             line2 = ser.readline().decode('utf-8').strip()
-            line3 = ser.readline().decode('utf-8').strip()
-            line4 = ser.readline().decode('utf-8').strip()
-            line5 = ser.readline().decode('utf-8').strip()
+            #line3 = ser.readline().decode('utf-8').strip()
+            #line4 = ser.readline().decode('utf-8').strip()
+            #line5 = ser.readline().decode('utf-8').strip()
 
             if line1 and line2 and line3 and line4 and line5:
                 try:
@@ -63,9 +63,9 @@ try:
                         round(elapsed_time, 3),
                         line1,
                         line2,
-                        line3,
-                        line4,
-                        line5
+                        #line3,
+                        #line4,
+                        #line5
                     ])
 
                     # Save data immediately
@@ -76,9 +76,9 @@ try:
                         f"Time: {elapsed_time:.3f} s | "
                         f" HX_1: {line1} | "
                         f" HX_2: {line2} | "
-                        f" HX_3: {line3} | "
-                        f" HX_4: {line4} | "
-                        f" HX_5: {line5}"
+                        #f" HX_3: {line3} | "
+                        #f" HX_4: {line4} | "
+                        #f" HX_5: {line5}"
                     )
 
                 except ValueError:
