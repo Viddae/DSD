@@ -7,6 +7,7 @@ Start logger: python logger.py
 For device connection on windows (to then use WSL): 
 1. Install: winget install --interactive --exact dorssel.usbipd-win
 2. Check the devices connected: usbipd list
-3. Bind device: usbipd bind --busid <busid>
-4. Attach device: usbipd attach --wsl --busid <busid>
+3. Bind device: usbipd bind --busid 'busid'
+4. Attach device: usbipd attach --wsl --busid 'busid'
 5. Verify inside WSL: lsusb
+6. Detach: usbipd detach --busid 'busid'

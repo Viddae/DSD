@@ -11,7 +11,7 @@ time.sleep(2)
 
 # 2. Choose output file location and name
 folder = r'.\DSD\test_python'
-file_name = 'HX711_measurements_2.csv'
+file_name = 'HX711_measurements_5.csv'
 
 filename = os.path.join(os.getcwd(), file_name)
 
@@ -39,8 +39,11 @@ try:
 
             line1 = ser.readline().decode('utf-8').strip()
             line2 = ser.readline().decode('utf-8').strip()
+            line3 = ser.readline().decode('utf-8').strip()
+            line4 = ser.readline().decode('utf-8').strip()
+            line5 = ser.readline().decode('utf-8').strip()
 
-            if line1 and line2:
+            if line1 and line2 and line3 and line4 and line5:
                 try:
                     # Separate the two sensor readings
                     #readings = line.split(',')
@@ -59,7 +62,10 @@ try:
                     writer.writerow([
                         round(elapsed_time, 3),
                         line1,
-                        line2
+                        line2,
+                        line3,
+                        line4,
+                        line5
                     ])
 
                     # Save data immediately
@@ -69,7 +75,10 @@ try:
                     print(
                         f"Time: {elapsed_time:.3f} s | "
                         f" HX_1: {line1} | "
-                        f" HX_2: {line2}"
+                        f" HX_2: {line2} | "
+                        f" HX_3: {line3} | "
+                        f" HX_4: {line4} | "
+                        f" HX_5: {line5}"
                     )
 
                 except ValueError:

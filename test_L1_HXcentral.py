@@ -3,8 +3,10 @@ import csv
 import time
 import os
 
+PORT = '/dev/ttyACM0'  # Change this to your Arduino's serial port
+
 # 1. Establish serial communication with Arduino
-ser = serial.Serial('COM3', 9600, timeout=1)
+ser = serial.Serial(PORT, 9600, timeout=1)
 
 # Wait for Arduino reset
 time.sleep(2)
