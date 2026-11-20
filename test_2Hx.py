@@ -58,7 +58,7 @@ try:
                     # Calculate elapsed time in seconds
                     elapsed_time = time.time() - start_time
 
-                    # Write time and both readings into CSV
+                    # Write time and both readings into CSV, if doesn't work try to convert into int "int(line1)", maybe earlier
                     writer.writerow([
                         round(elapsed_time, 3),
                         line1,

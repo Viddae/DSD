@@ -3,6 +3,7 @@
 #define N_SENSORS 12
 #define SERIAL_BAUD 115200
 #define COMMAND_BUFFER_SIZE 180
+#define TARE_SAMPLES 10
 
 int clockPin = -1;
 int doutPins[N_SENSORS];
@@ -13,6 +14,12 @@ size_t commandLength = 0;
 
 uint32_t rawData[N_SENSORS];
 int32_t readings[N_SENSORS];
+int32_t tareOffsets[N_SENSORS];
+bool tareComplete = false;
+
+bool readAllSensors();
+bool averageReadings(float averages[N_SENSORS]);
+bool performTare();
 
 bool isUsableDoutPin(int pin) {
   return pin >= 0 && pin <= 39 && !(pin >= 6 && pin <= 11) && pin != 1 && pin != 3;
@@ -68,6 +75,7 @@ void configurePins(int requestedClockPin, const int requestedDoutPins[N_SENSORS]
   pinMode(clockPin, OUTPUT);
   digitalWrite(clockPin, LOW);
   configured = true;
+  tareComplete = false;
   printConfigSuccess();
 }
 
@@ -109,9 +117,35 @@ void handleCommand(char *command) {
     return;
   }
 
+  if (strcmp(commandName, "TARE") == 0) {
+    if (running) {
+      printError("TARE_WHILE_RUNNING");
+      return;
+    }
+    if (!configured) {
+      printError("NOT_CONFIGURED");
+      return;
+    }
+    if (strtok(nullptr, " \t") != nullptr) {
+      printError("BAD_TARE,ARGUMENT_COUNT");
+      return;
+    }
+    if (performTare()) {
+      Serial.println("OK,TARE");
+    }
+    else {
+      printError("TARE_NOT_READY");
+    }
+    return;
+  }
+
   if (strcmp(commandName, "START") == 0) {
     if (!configured) {
       printError("NOT_CONFIGURED");
+      return;
+    }
+    if (!tareComplete && !performTare()) {
+      printError("TARE_NOT_READY");
       return;
     }
     running = true;
@@ -175,6 +209,16 @@ bool waitForReady() {
     }
 
     if (millis() - startTime > 1000) {
+      Serial.print("ERR,NOT_READY,PINS");
+      for (int i = 0; i < N_SENSORS; i++) {
+        if (digitalRead(doutPins[i]) != LOW) {
+          Serial.print(",H");
+          Serial.print(i + 1);
+          Serial.print("=GPIO");
+          Serial.print(doutPins[i]);
+        }
+      }
+      Serial.println();
       return false;
     }
   }
@@ -229,6 +273,37 @@ bool readAllSensors() {
   return true;
 }
 
+bool averageReadings(float averages[N_SENSORS]) {
+  int64_t totals[N_SENSORS] = {0};
+
+  for (int sample = 0; sample < TARE_SAMPLES; sample++) {
+    if (!readAllSensors()) {
+      return false;
+    }
+    for (int i = 0; i < N_SENSORS; i++) {
+      totals[i] += readings[i];
+    }
+  }
+
+  for (int i = 0; i < N_SENSORS; i++) {
+    averages[i] = (float)totals[i] / TARE_SAMPLES;
+  }
+  return true;
+}
+
+bool performTare() {
+  float averages[N_SENSORS];
+  if (!averageReadings(averages)) {
+    return false;
+  }
+
+  for (int i = 0; i < N_SENSORS; i++) {
+    tareOffsets[i] = (int32_t)averages[i];
+  }
+  tareComplete = true;
+  return true;
+}
+
 // ------------------------------------------------
 // Main loop
 // ------------------------------------------------
@@ -247,7 +322,12 @@ void loop() {
 
     for (int i = 0; i < N_SENSORS; i++) {
       Serial.print(",");
-      Serial.print((long)readings[i]);
+      if (tareComplete) {
+        Serial.print((long)readings[i] - (long)tareOffsets[i]);
+      }
+      else {
+        Serial.print((long)readings[i]);
+      }
     }
 
     Serial.println();

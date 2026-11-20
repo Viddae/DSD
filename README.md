@@ -41,19 +41,32 @@ arduino-cli compile --fqbn esp32:esp32:esp32 Testx12_opti/Testx12_opti.ino
 arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32 Testx12_opti/Testx12_opti.ino
 ```
 
+For the test:
+
+```bash
+arduino-cli compile --fqbn esp32:esp32:esp32 Test1x1/Test1x1.ino
+arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32 Test1x1/Test1x1.ino
+```
+
 Capture CSV data with:
 
 ```bash
-python3 logger.py --port /dev/ttyACM0 --clock-pin 15 \
-	--dout-pins 13 12 14 27 26 25 33 32 35 34 39 36 \
+python3 logger.py --port /dev/ttyUSB0 --clock-pin 15 \
+	--dout-pins 16 17 5 18 19 21 22 32 33 25 26 27 \
 	--output sensor_log.csv
 ```
 If inside venv:
 
 ```bash
-python logger.py --port /dev/ttyACM0 --clock-pin 15 \
-	--dout-pins 13 12 14 27 26 25 33 32 35 34 39 36 \
+python logger.py --port /dev/ttyUSB0 --clock-pin 15 \
+	--dout-pins 16 17 5 18 19 21 22 32 33 25 26 27 \
 	--output sensor_log.csv
+```
+
+For the plot run live from the csv:
+
+```bash
+python3 plot.py --watch
 ```
 
 The CSV contains `host_time_s`, `board_time_ms`, and twelve HX711 columns.
