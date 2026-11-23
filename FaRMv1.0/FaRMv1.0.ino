@@ -4,15 +4,14 @@
 #define SERIAL_BAUD 115200
 #define COMMAND_BUFFER_SIZE 180
 #define TARE_SAMPLES 10
-#define FALL_GRID_COLUMNS 6
-#define FALL_GRID_ROWS 2
+#define GRID_COLUMNS 6
+#define GRID_ROWS 2
 
-#define FALL_ACTIVATION_THRESHOLD 20000
-#define FALL_SENSOR_THRESHOLD 2000
-#define FALL_PERSISTENCE_MS 3000
-#define FALL_PROBABILITY_HIGH 0.60f
-#define FALL_PROBABILITY_LOW 0.30f
-#define FALL_SMOOTHING 0.35f
+#define DEFAULT_MIN_LOAD 20000
+#define DEFAULT_PERSISTENCE_MS 3000
+#define DEFAULT_THRESHOLD_HIGH 0.60f
+#define DEFAULT_THRESHOLD_LOW 0.30f
+#define DEFAULT_SMOOTHING 0.35f
 
 enum FallState {
   FALL_IDLE,
@@ -36,13 +35,23 @@ bool tareComplete = false;
 FallState fallState = FALL_IDLE;
 float smoothedFallProbability = 0.0f;
 unsigned long suspectedSinceMs = 0;
-unsigned long lastDataMs = 0;
-int32_t activationThreshold = FALL_ACTIVATION_THRESHOLD;
-int32_t sensorThreshold = FALL_SENSOR_THRESHOLD;
-unsigned long persistenceThresholdMs = FALL_PERSISTENCE_MS;
-float probabilityHigh = FALL_PROBABILITY_HIGH;
-float probabilityLow = FALL_PROBABILITY_LOW;
-float smoothingAlpha = FALL_SMOOTHING;
+
+int32_t minimumLoad = DEFAULT_MIN_LOAD;
+unsigned long persistenceMs = DEFAULT_PERSISTENCE_MS;
+float thresholdHigh = DEFAULT_THRESHOLD_HIGH;
+float thresholdLow = DEFAULT_THRESHOLD_LOW;
+float smoothingAlpha = DEFAULT_SMOOTHING;
+
+float meanNeff = 0.0f;
+float stdNeff = 1.0f;
+float meanVariance = 0.0f;
+float stdVariance = 1.0f;
+float weightNeff = 1.0f;
+float weightVariance = 1.0f;
+float scoreBias = 0.0f;
+bool modelConfigured = false;
+
+int trainingLabel = -1;
 
 bool readAllSensors();
 bool averageReadings(float averages[N_SENSORS]);
@@ -191,41 +200,54 @@ void handleCommand(char *command) {
     return;
   }
 
-  if (strcmp(commandName, "SET_ACTIVATION") == 0) {
-    char *token = strtok(nullptr, " \t");
-    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_ACTIVATION,ARGUMENT_COUNT");
+  if (strcmp(commandName, "SET_MODEL") == 0) {
+    char *parameters[7];
+    for (int i = 0; i < 7; i++) {
+      parameters[i] = strtok(nullptr, " \t");
+      if (parameters[i] == nullptr) {
+        printError("BAD_MODEL,ARGUMENT_COUNT");
+        return;
+      }
+    }
+    if (strtok(nullptr, " \t") != nullptr) {
+      printError("BAD_MODEL,ARGUMENT_COUNT");
       return;
     }
-    activationThreshold = atol(token);
-    if (activationThreshold < 0) activationThreshold = 0;
-    Serial.print("OK,SET_ACTIVATION,");
-    Serial.println(activationThreshold);
+
+    float nextMeanNeff = atof(parameters[0]);
+    float nextStdNeff = atof(parameters[1]);
+    float nextMeanVariance = atof(parameters[2]);
+    float nextStdVariance = atof(parameters[3]);
+    float nextWeightNeff = atof(parameters[4]);
+    float nextWeightVariance = atof(parameters[5]);
+    float nextBias = atof(parameters[6]);
+
+    if (nextStdNeff <= 0.0f || nextStdVariance <= 0.0f) {
+      printError("BAD_MODEL,NONZERO_STD");
+      return;
+    }
+
+    meanNeff = nextMeanNeff;
+    stdNeff = nextStdNeff;
+    meanVariance = nextMeanVariance;
+    stdVariance = nextStdVariance;
+    weightNeff = nextWeightNeff;
+    weightVariance = nextWeightVariance;
+    scoreBias = nextBias;
+    modelConfigured = true;
+    Serial.println("OK,SET_MODEL");
     return;
   }
 
-  if (strcmp(commandName, "SET_SENSOR") == 0) {
+  if (strcmp(commandName, "SET_MIN_LOAD") == 0) {
     char *token = strtok(nullptr, " \t");
     if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_SENSOR,ARGUMENT_COUNT");
+      printError("BAD_MIN_LOAD,ARGUMENT_COUNT");
       return;
     }
-    sensorThreshold = atol(token);
-    if (sensorThreshold < 0) sensorThreshold = 0;
-    Serial.print("OK,SET_SENSOR,");
-    Serial.println(sensorThreshold);
-    return;
-  }
-
-  if (strcmp(commandName, "SET_PERSIST") == 0) {
-    char *token = strtok(nullptr, " \t");
-    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_PERSIST,ARGUMENT_COUNT");
-      return;
-    }
-    persistenceThresholdMs = (unsigned long)max((long)0, atol(token));
-    Serial.print("OK,SET_PERSIST,");
-    Serial.println(persistenceThresholdMs);
+    minimumLoad = (int32_t)max((long)0, atol(token));
+    Serial.print("OK,SET_MIN_LOAD,");
+    Serial.println(minimumLoad);
     return;
   }
 
@@ -237,19 +259,28 @@ void handleCommand(char *command) {
       printError("BAD_THRESHOLDS,ARGUMENT_COUNT");
       return;
     }
-    float requestedHigh = atof(highToken);
-    float requestedLow = atof(lowToken);
-    if (requestedHigh <= 0.0f || requestedHigh >= 1.0f ||
-        requestedLow <= 0.0f || requestedLow >= requestedHigh) {
+    float nextHigh = atof(highToken);
+    float nextLow = atof(lowToken);
+    if (nextHigh <= 0.0f || nextHigh >= 1.0f ||
+        nextLow <= 0.0f || nextLow >= nextHigh) {
       printError("BAD_THRESHOLDS,RANGE");
       return;
     }
-    probabilityHigh = requestedHigh;
-    probabilityLow = requestedLow;
-    Serial.print("OK,SET_THRESHOLDS,");
-    Serial.print(probabilityHigh, 2);
-    Serial.print(",");
-    Serial.println(probabilityLow, 2);
+    thresholdHigh = nextHigh;
+    thresholdLow = nextLow;
+    Serial.println("OK,SET_THRESHOLDS");
+    return;
+  }
+
+  if (strcmp(commandName, "SET_PERSIST") == 0) {
+    char *token = strtok(nullptr, " \t");
+    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
+      printError("BAD_PERSIST,ARGUMENT_COUNT");
+      return;
+    }
+    persistenceMs = (unsigned long)max((long)0, atol(token));
+    Serial.print("OK,SET_PERSIST,");
+    Serial.println(persistenceMs);
     return;
   }
 
@@ -259,14 +290,30 @@ void handleCommand(char *command) {
       printError("BAD_SMOOTHING,ARGUMENT_COUNT");
       return;
     }
-    float requestedAlpha = atof(token);
-    if (requestedAlpha <= 0.0f || requestedAlpha > 1.0f) {
+    float nextAlpha = atof(token);
+    if (nextAlpha <= 0.0f || nextAlpha > 1.0f) {
       printError("BAD_SMOOTHING,RANGE");
       return;
     }
-    smoothingAlpha = requestedAlpha;
-    Serial.print("OK,SET_SMOOTHING,");
-    Serial.println(smoothingAlpha, 2);
+    smoothingAlpha = nextAlpha;
+    Serial.println("OK,SET_SMOOTHING");
+    return;
+  }
+
+  if (strcmp(commandName, "LABEL") == 0) {
+    char *token = strtok(nullptr, " \t");
+    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
+      printError("BAD_LABEL,ARGUMENT_COUNT");
+      return;
+    }
+    int nextLabel = atoi(token);
+    if (nextLabel != 0 && nextLabel != 1) {
+      printError("BAD_LABEL,RANGE");
+      return;
+    }
+    trainingLabel = nextLabel;
+    Serial.print("OK,LABEL,");
+    Serial.println(trainingLabel);
     return;
   }
 
@@ -445,68 +492,33 @@ void printFallStatus() {
   Serial.print("FALL_STATUS,");
   Serial.print(stateName);
   Serial.print(",");
-  Serial.print(smoothedFallProbability, 3);
-  Serial.println();
+  Serial.print(smoothedFallProbability, 6);
+  Serial.print(",");
+  Serial.println(trainingLabel);
 }
 
-static int countActiveFootClusters(const int32_t force[N_SENSORS],
-                                   bool active[N_SENSORS]) {
-  bool visited[N_SENSORS] = {false};
-  int clusters = 0;
-
-  for (int i = 0; i < N_SENSORS; i++) {
-    active[i] = force[i] >= sensorThreshold;
-  }
-
-  for (int i = 0; i < N_SENSORS; i++) {
-    if (!active[i] || visited[i]) continue;
-
-    clusters++;
-    int stack[N_SENSORS];
-    int stackSize = 0;
-    stack[stackSize++] = i;
-    visited[i] = true;
-
-    while (stackSize > 0) {
-      int current = stack[--stackSize];
-      int row = current / FALL_GRID_COLUMNS;
-      int column = current % FALL_GRID_COLUMNS;
-
-      for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-          if (dx == 0 && dy == 0) continue;
-          int nextRow = row + dy;
-          int nextColumn = column + dx;
-          if (nextRow < 0 || nextRow >= FALL_GRID_ROWS ||
-              nextColumn < 0 || nextColumn >= FALL_GRID_COLUMNS) continue;
-
-          int next = nextRow * FALL_GRID_COLUMNS + nextColumn;
-          if (active[next] && !visited[next]) {
-            visited[next] = true;
-            stack[stackSize++] = next;
-          }
-        }
-      }
-    }
-  }
-
-  return clusters;
+static float sigmoid(float value) {
+  if (value >= 20.0f) return 1.0f;
+  if (value <= -20.0f) return 0.0f;
+  return 1.0f / (1.0f + exp(-value));
 }
 
 void updateFallDetection() {
-  int32_t force[N_SENSORS];
-  int64_t totalForce = 0;
+  float force[N_SENSORS];
+  float totalForce = 0.0f;
+  float pressure[N_SENSORS];
 
   for (int i = 0; i < N_SENSORS; i++) {
-    int32_t corrected = (int32_t)((int64_t)readings[i] -
-                                  (int64_t)tareOffsets[i]);
+    int64_t corrected =
+        (int64_t)readings[i] - (int64_t)tareOffsets[i];
     if (corrected < 0) corrected = 0;
-    force[i] = corrected;
-    totalForce += corrected;
+    force[i] = (float)corrected;
+    totalForce += force[i];
   }
 
   unsigned long now = millis();
-  if (totalForce < activationThreshold) {
+
+  if (totalForce < (float)minimumLoad) {
     if (fallState != FALL_IDLE) {
       fallState = FALL_IDLE;
       smoothedFallProbability = 0.0f;
@@ -522,32 +534,83 @@ void updateFallDetection() {
     printFallStatus();
   }
 
-  if (fallState == FALL_CONFIRMED) return;
+  float pressureSquaredSum = 0.0f;
+  float centerX = 0.0f;
+  float centerY = 0.0f;
 
-  bool active[N_SENSORS];
-  int footClusters = countActiveFootClusters(force, active);
+  for (int i = 0; i < N_SENSORS; i++) {
+    pressure[i] = force[i] / totalForce;
+    pressureSquaredSum += pressure[i] * pressure[i];
 
-  // Exactly two separated active clusters is the standing signature.
-  // Every other activated distribution is anomalous and becomes a fall candidate.
-  float rawFallProbability = (footClusters == 2) ? 0.05f : 0.95f;
+    int row = i / GRID_COLUMNS;
+    int column = i % GRID_COLUMNS;
+    centerX += pressure[i] * (float)column;
+    centerY += pressure[i] * (float)row;
+  }
+
+  float effectiveSensors =
+      (pressureSquaredSum > 0.0f) ? 1.0f / pressureSquaredSum : 0.0f;
+
+  float spatialVariance = 0.0f;
+  for (int i = 0; i < N_SENSORS; i++) {
+    int row = i / GRID_COLUMNS;
+    int column = i % GRID_COLUMNS;
+    float dx = (float)column - centerX;
+    float dy = (float)row - centerY;
+    spatialVariance += pressure[i] * (dx * dx + dy * dy);
+  }
+
+  float rawFallProbability = 0.5f;
+  if (modelConfigured) {
+    float standardizedNeff =
+        (effectiveSensors - meanNeff) / stdNeff;
+    float standardizedVariance =
+        (spatialVariance - meanVariance) / stdVariance;
+    float score =
+        scoreBias +
+        weightNeff * standardizedNeff +
+        weightVariance * standardizedVariance;
+    rawFallProbability = sigmoid(score);
+  }
+
   smoothedFallProbability =
       smoothingAlpha * rawFallProbability +
       (1.0f - smoothingAlpha) * smoothedFallProbability;
 
+  Serial.print("FEATURES,");
+  Serial.print(now);
+  Serial.print(",");
+  Serial.print(totalForce, 2);
+  Serial.print(",");
+  Serial.print(effectiveSensors, 6);
+  Serial.print(",");
+  Serial.print(spatialVariance, 6);
+  Serial.print(",");
+  Serial.print(centerX, 6);
+  Serial.print(",");
+  Serial.print(centerY, 6);
+  Serial.print(",");
+  Serial.print(rawFallProbability, 6);
+  Serial.print(",");
+  Serial.print(smoothedFallProbability, 6);
+  Serial.print(",");
+  Serial.println(trainingLabel);
+
+  if (fallState == FALL_CONFIRMED) return;
+
   if (fallState == FALL_MONITORING &&
-      smoothedFallProbability >= probabilityHigh) {
+      smoothedFallProbability >= thresholdHigh) {
     fallState = FALL_SUSPECTED;
     suspectedSinceMs = now;
     printFallStatus();
   }
 
   if (fallState == FALL_SUSPECTED) {
-    if (smoothedFallProbability <= probabilityLow) {
+    if (smoothedFallProbability <= thresholdLow) {
       fallState = FALL_MONITORING;
       suspectedSinceMs = 0;
       printFallStatus();
-    } else if ((unsigned long)(now - suspectedSinceMs) >=
-               persistenceThresholdMs) {
+    } else if ((unsigned long)(now - suspectedSinceMs) >= persistenceMs) {
       fallState = FALL_CONFIRMED;
       printFallStatus();
       Serial.println("ALERT,FALL_CONFIRMED");
@@ -568,7 +631,6 @@ void loop() {
 
   if (readAllSensors()) {
     updateFallDetection();
-    lastDataMs = millis();
 
     Serial.print("DATA,");
     Serial.print(millis());
