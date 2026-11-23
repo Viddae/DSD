@@ -37,8 +37,8 @@ not be used with a shared SCK line.
 Compile and upload with the ESP32 board FQBN installed on your system:
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32 Testx12_opti/Testx12_opti.ino
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32 Testx12_opti/Testx12_opti.ino
+arduino-cli compile --fqbn esp32:esp32:esp32 FaRM/FaRMv1.0.ino
+arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32 FaRM/FaRMv1.0.ino
 ```
 
 For the test:
