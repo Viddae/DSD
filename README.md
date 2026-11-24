@@ -97,6 +97,77 @@ The CSV contains host time fields, board time, derived features
 (`neff` and `spatial_variance`), the session label, the session ID, and twelve
 HX711 reading columns.
 
+## Experimental pressure-distribution classifier
+
+`New/New.ino` reuses the synchronized 12-channel acquisition, runtime `CONFIG`
+pins, tare command, and `LABEL` protocol from `Parameters/Parameters.ino`. It
+does not use an HX711 library. Each sensor gets its own tare offset; the
+`SENSOR_SCALE` values in the sketch can convert tare-corrected counts to
+calibrated force units after known-weight calibration. Until those are set,
+measurements and the configurable noise threshold are in HX711 counts. The
+1 mm sensor-spacing values are placeholders; replace them with measured
+centre-to-centre distances before interpreting coordinates or distances.
+
+Compile and upload the new sketch:
+
+```bash
+arduino-cli compile --fqbn esp32:esp32:esp32 New/New.ino
+arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 New/New.ino
+```
+
+Run `logger.py` with the same `--labeled-sessions` command shown above. The
+logger's CSV stores labeled, tare-corrected readings from all twelve sensors,
+which are the inputs needed to calculate and train the new features offline.
+The sketch also emits a `FRAME` CSV row per measurement containing validity,
+total force, effective sensor count, both centre coordinates, centre distance,
+two-cluster error in mm² and normalized form, cluster-force ratio, logistic
+score, fall probability, predicted class, label, and all twelve calibrated
+sensor forces. The existing logger ignores these `FRAME` rows; its sensor
+readings and labels remain suitable for recomputing the features during model
+training.
+
+The logistic-regression coefficients are zero placeholders and must be trained
+from labeled experimental data before interpreting predictions. Set the sensor
+spacings, scale factors, threshold, feature switches, and trained coefficients
+in `New/New.ino` to match the acquisition and training setup. If Python training
+uses standardized features, convert the fitted coefficients back to the raw
+feature units before placing them in the sketch. Evaluate on separate sessions
+or participants; do not assume all falls or standing postures have one pressure
+shape.
+
+For training, collect representative, safely supervised sessions with `0` for
+standing and `1` for fall-state examples. The logger's `hx1` through `hx12`
+columns are tare-corrected counts; apply the same per-sensor scale factors,
+negative-value clamp, and minimum-force threshold used by the sketch. For each
+row, calculate the four features in this order:
+`N_eff`, `D12` in mm, normalized `E2`, and `R`. Exclude invalid zero-force rows.
+Fit binary logistic regression against the `label` column and validate using
+held-out sessions (not a random split of adjacent frames). If the training
+library standardizes feature `j` as `(x[j] - mean[j]) / scale[j]`, convert its
+fitted coefficients before copying them into the sketch:
+
+```text
+w_raw[j] = w_standardized[j] / scale[j]
+b_raw = b_standardized - sum(w_standardized[j] * mean[j] / scale[j])
+```
+
+Copy `b_raw` and the four `w_raw` values into the corresponding constants in
+`New/New.ino`. Use exactly the same spacing, force calibration, threshold, and
+feature definitions for training and on-device inference.
+
+Run the host-side synthetic checks against the same feature implementation
+before connecting real sensors:
+
+```bash
+g++ -std=c++11 -Wall -Wextra -Werror \
+  tests/pressure_features_test.cpp -o /tmp/pressure_features_test
+/tmp/pressure_features_test
+```
+
+The tests print and check two separated equal loads, two close equal loads, a
+broad six-sensor region, a dominant load with a small secondary load, uniform
+force across all twelve sensors, zero force, and invalid readings.
+
 ## Existing Arduino commands
 
 To move into the Python environment: `source venv/bin/activate`.
