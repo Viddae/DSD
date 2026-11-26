@@ -6,7 +6,7 @@ from datetime import datetime
 import serial
 
 
-SENSOR_COUNT = 12  # Number of HX711 sensors connected to the ESP32
+SENSOR_COUNT = 10  # Number of HX711 sensors connected to the ESP32
 
 
 def parse_arguments():

@@ -5,14 +5,11 @@
 
 namespace pressure {
 
-constexpr int SENSOR_COUNT = 12;
+constexpr int SENSOR_COUNT = 10;
 constexpr int GRID_ROWS = 2;
-constexpr int GRID_COLUMNS = 6;
+constexpr int GRID_COLUMNS = 5;
 
 struct FeatureConfig {
-  float dxMm;
-  float dyMm;
-  float minimumForce;
   int maxKMeansIterations;
 };
 
@@ -24,8 +21,8 @@ struct Features {
   float centerY1;
   float centerX2;
   float centerY2;
-  float centerDistanceMm;
-  float twoClusterErrorMm2;
+  float centerDistanceGridUnits;
+  float twoClusterErrorGridUnitsSquared;
   float twoClusterErrorNormalized;
   float clusterForceRatio;
 };
@@ -49,7 +46,6 @@ inline float squaredDistance(float x1, float y1, float x2, float y2) {
 inline bool assignToNearestCenters(const float forces[SENSOR_COUNT],
                                   float centerX1, float centerY1,
                                   float centerX2, float centerY2,
-                                  float dxMm, float dyMm,
                                   int assignments[SENSOR_COUNT],
                                   float &force1, float &force2,
                                   float &weightedX1, float &weightedY1,
@@ -71,24 +67,22 @@ inline bool assignToNearestCenters(const float forces[SENSOR_COUNT],
 
     const float x = static_cast<float>(i % GRID_COLUMNS);
     const float y = static_cast<float>(i / GRID_COLUMNS);
-    const float xMm = x * dxMm;
-    const float yMm = y * dyMm;
     const float distance1 =
-        squaredDistance(xMm, yMm, centerX1, centerY1);
+        squaredDistance(x, y, centerX1, centerY1);
     const float distance2 =
-        squaredDistance(xMm, yMm, centerX2, centerY2);
+        squaredDistance(x, y, centerX2, centerY2);
     const int cluster = distance1 <= distance2 ? 0 : 1;
     assignments[i] = cluster;
 
     if (cluster == 0) {
       force1 += forces[i];
-      weightedX1 += forces[i] * xMm;
-      weightedY1 += forces[i] * yMm;
+      weightedX1 += forces[i] * x;
+      weightedY1 += forces[i] * y;
       weightedError += forces[i] * distance1;
     } else {
       force2 += forces[i];
-      weightedX2 += forces[i] * xMm;
-      weightedY2 += forces[i] * yMm;
+      weightedX2 += forces[i] * x;
+      weightedY2 += forces[i] * y;
       weightedError += forces[i] * distance2;
     }
   }
@@ -111,8 +105,8 @@ inline bool fitTwoCenters(const float forces[SENSOR_COUNT],
 
   if (activeCount == 1) {
     const int sensor = activeSensors[0];
-    bestFit.centerX1 = static_cast<float>(sensor % GRID_COLUMNS) * config.dxMm;
-    bestFit.centerY1 = static_cast<float>(sensor / GRID_COLUMNS) * config.dyMm;
+    bestFit.centerX1 = static_cast<float>(sensor % GRID_COLUMNS);
+    bestFit.centerY1 = static_cast<float>(sensor / GRID_COLUMNS);
     bestFit.centerX2 = bestFit.centerX1;
     bestFit.centerY2 = bestFit.centerY1;
     bestFit.force1 = forces[sensor];
@@ -132,14 +126,10 @@ inline bool fitTwoCenters(const float forces[SENSOR_COUNT],
     for (int second = first + 1; second < activeCount; ++second) {
       const int firstSensor = activeSensors[first];
       const int secondSensor = activeSensors[second];
-      float centerX1 =
-          static_cast<float>(firstSensor % GRID_COLUMNS) * config.dxMm;
-      float centerY1 =
-          static_cast<float>(firstSensor / GRID_COLUMNS) * config.dyMm;
-      float centerX2 =
-          static_cast<float>(secondSensor % GRID_COLUMNS) * config.dxMm;
-      float centerY2 =
-          static_cast<float>(secondSensor / GRID_COLUMNS) * config.dyMm;
+      float centerX1 = static_cast<float>(firstSensor % GRID_COLUMNS);
+      float centerY1 = static_cast<float>(firstSensor / GRID_COLUMNS);
+      float centerX2 = static_cast<float>(secondSensor % GRID_COLUMNS);
+      float centerY2 = static_cast<float>(secondSensor / GRID_COLUMNS);
 
       bool validFit = true;
       for (int iteration = 0; iteration < maxIterations; ++iteration) {
@@ -147,9 +137,9 @@ inline bool fitTwoCenters(const float forces[SENSOR_COUNT],
         float force1, force2, weightedX1, weightedY1;
         float weightedX2, weightedY2, weightedError;
         if (!assignToNearestCenters(
-                forces, centerX1, centerY1, centerX2, centerY2, config.dxMm,
-                config.dyMm, assignments, force1, force2, weightedX1,
-                weightedY1, weightedX2, weightedY2, weightedError)) {
+                forces, centerX1, centerY1, centerX2, centerY2, assignments,
+                force1, force2, weightedX1, weightedY1, weightedX2, weightedY2,
+                weightedError)) {
           validFit = false;
           break;
         }
@@ -179,9 +169,9 @@ inline bool fitTwoCenters(const float forces[SENSOR_COUNT],
       float force1, force2, weightedX1, weightedY1;
       float weightedX2, weightedY2, weightedError;
       if (!assignToNearestCenters(
-              forces, centerX1, centerY1, centerX2, centerY2, config.dxMm,
-              config.dyMm, assignments, force1, force2, weightedX1,
-              weightedY1, weightedX2, weightedY2, weightedError)) {
+              forces, centerX1, centerY1, centerX2, centerY2, assignments,
+              force1, force2, weightedX1, weightedY1, weightedX2, weightedY2,
+              weightedError)) {
         continue;
       }
 
@@ -205,22 +195,24 @@ inline bool calculateFeatures(const float inputForces[SENSOR_COUNT],
                               float calibratedForces[SENSOR_COUNT],
                               const FeatureConfig &config, Features &features) {
   features = {};
-  if (!(config.dxMm > 0.0f) || !(config.dyMm > 0.0f)) {
-    return false;
-  }
-
   float squaredForceSum = 0.0f;
+  bool validInputs = true;
   for (int i = 0; i < SENSOR_COUNT; ++i) {
-    float force = inputForces[i];
-    if (!isfinite(force) || force < 0.0f || force < config.minimumForce) {
-      force = 0.0f;
-    }
+    const float force = inputForces[i];
     calibratedForces[i] = force;
+    if (!isfinite(force)) {
+      validInputs = false;
+      continue;
+    }
+    if (force < 0.0f) {
+      validInputs = false;
+    }
     features.totalForce += force;
     squaredForceSum += force * force;
   }
 
-  if (!(features.totalForce > 0.0f) || !(squaredForceSum > 0.0f)) {
+  if (!validInputs || !(features.totalForce > 0.0f) ||
+      !(squaredForceSum > 0.0f)) {
     return false;
   }
 
@@ -237,19 +229,18 @@ inline bool calculateFeatures(const float inputForces[SENSOR_COUNT],
   features.centerY1 = fit.centerY1;
   features.centerX2 = fit.centerX2;
   features.centerY2 = fit.centerY2;
-  features.centerDistanceMm =
+  features.centerDistanceGridUnits =
       sqrtf(squaredDistance(fit.centerX1, fit.centerY1, fit.centerX2,
                             fit.centerY2));
-  features.twoClusterErrorMm2 = fit.weightedError / features.totalForce;
+  features.twoClusterErrorGridUnitsSquared =
+      fit.weightedError / features.totalForce;
 
-  const float lengthX =
-      static_cast<float>(GRID_COLUMNS - 1) * config.dxMm;
-  const float lengthY =
-      static_cast<float>(GRID_ROWS - 1) * config.dyMm;
+  const float lengthX = static_cast<float>(GRID_COLUMNS - 1);
+  const float lengthY = static_cast<float>(GRID_ROWS - 1);
   const float matrixSizeSquared = lengthX * lengthX + lengthY * lengthY;
   if (matrixSizeSquared > 0.0f) {
     features.twoClusterErrorNormalized =
-        features.twoClusterErrorMm2 / matrixSizeSquared;
+        features.twoClusterErrorGridUnitsSquared / matrixSizeSquared;
   }
 
   const float largerCluster =

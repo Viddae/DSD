@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 
 # Set these manually to match the physical cell layout and reading range.
 GRID_ROWS = 2
-GRID_COLUMNS = 6
+GRID_COLUMNS = 5
 COLOR_MIN = -100000
 COLOR_MAX = 100000
 
@@ -25,7 +25,7 @@ def parse_arguments():
 		"--dout-pins",
 		type=int,
 		nargs="+",
-		default=[16, 17, 5, 18, 19, 21, 22, 32, 33, 25, 26, 27],
+		default=[16, 17, 5, 18, 21, 22, 33, 25, 26, 27],
 		metavar="PIN",
 		help="DOUT pins in hx1, hx2, ... column order",
 	)

@@ -1,6 +1,6 @@
 #include <Arduino.h>
 
-#define N_SENSORS 12
+#define N_SENSORS 10
 #define SERIAL_BAUD 115200
 #define COMMAND_BUFFER_SIZE 180
 #define TARE_SAMPLES 10

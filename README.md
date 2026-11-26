@@ -1,10 +1,10 @@
 # DSD
 
-## 12-channel ESP32 acquisition
+## 10-channel ESP32 acquisition
 
-Use `Testx12_opti/Testx12_opti.ino` for twelve HX711 modules connected to one shared
-clock pin. Each module needs its own DOUT pin. The sketch is intended for an
-ESP32 DevKit and uses `115200` baud.
+Use `Parameters/Parameters.ino` for ten HX711 modules in a 2×5 grid, connected
+to one shared clock pin. Each module needs its own DOUT pin. The sketch is
+intended for an ESP32 DevKit and uses `115200` baud.
 
 GPIO rules:
 
@@ -15,32 +15,30 @@ GPIO rules:
 	ESP32 board.
 
 The serial protocol is newline-delimited. Configure the board with one command
-containing the clock pin followed by twelve DOUT pins:
+containing the clock pin followed by ten DOUT pins. List DOUT pins in physical
+row-major order: the five sensors in the first row, then the five in the
+second row:
 
 ```text
-CONFIG <clock> <dout1> <dout2> ... <dout12>
+CONFIG <clock> <dout1> <dout2> ... <dout10>
 START
 STOP
 ```
 
-While running, valid measurements are emitted as:
+While running, each complete measurement frame is emitted as:
 
 ```text
-DATA,<board_millis>,<hx1>,<hx2>,...,<hx12>
+DATA,<board_millis>,<hx1>,<hx2>,...,<hx10>
 ```
 
-The `Parameters` sketch also emits derived training features:
-
-```text
-TRAIN,<board_millis>,<effective_sensors>,<spatial_variance>,<label>
-```
-
-The board performs a tare during `START`. In labeled mode, send `0` or
-`1` to select the label for subsequent measurements, and `end` to stop the logger.
+`Parameters/Parameters.ino` only acquires, tares and streams the ten
+measurements. The host logger assigns labels, so the acquisition sketch does
+not need classifier or labeling code. `START` performs a tare if one has not
+already been done.
 
 Errors and acknowledgements begin with `ERR,` or `OK,` so a host can ignore
 them while parsing measurements. Shared-clock acquisition is implemented in
-the optimized sketch; twelve independent `HX711::read_average()` calls should
+the optimized sketch; ten independent `HX711::read_average()` calls should
 not be used with a shared SCK line.
 
 Compile and upload with the ESP32 board FQBN installed on your system:
@@ -63,17 +61,21 @@ Capture CSV data with:
 python3 logger.py \
   --port /dev/ttyUSB0 \
   --clock-pin 15 \
-  --dout-pins 16 17 5 18 19 21 22 32 33 25 26 27 \
+  --dout-pins 16 17 5 18 21 22 33 25 26 27 \
   --output sensor_log.csv \
+  --training-output training_measurements.csv \
   --labeled-sessions \
   --session-seconds 5
 ```
 
-With `--labeled-sessions`, the logger waits for you to enter `0` or `1` and
-press Enter. It then records one session for the number of seconds specified
-by `--session-seconds`, pauses recording, and waits for the next label. Enter
-`end` to stop. Keep the sensors unloaded while the logger starts so the tare
-measurement is taken without applied force.
+The logger writes every frame to `sensor_log.csv`, which remains readable by
+`plot.py`. While `--labeled-sessions` is enabled, enter `0` for standing or `1`
+for a fall-state example and press Enter. Frames collected during that timed
+session are also written to `training_measurements.csv` as raw signed
+tare-corrected readings, with the label and session id. Between sessions, plot
+data continues to be recorded but is not added to the labeled training file.
+Enter `end` to stop. Keep the sensors unloaded when logging starts so the
+initial tare is valid.
 
 If inside venv:
 
@@ -81,8 +83,9 @@ If inside venv:
 python logger.py \
   --port /dev/ttyUSB0 \
   --clock-pin 15 \
-  --dout-pins 16 17 5 18 19 21 22 32 33 25 26 27 \
+  --dout-pins 16 17 5 18 21 22 33 25 26 27 \
   --output sensor_log.csv \
+  --training-output training_measurements.csv \
   --labeled-sessions \
   --session-seconds 5
 ```
@@ -93,20 +96,25 @@ For the plot run live from the csv:
 python3 plot.py --watch
 ```
 
-The CSV contains host time fields, board time, derived features
-(`neff` and `spatial_variance`), the session label, the session ID, and twelve
-HX711 reading columns.
+`sensor_log.csv` contains host and board timestamps, `label`, `session_id`,
+and `hx1` through `hx10`; it remains the source for `plot.py`.
+`training_measurements.csv` contains only labeled samples, in the same raw
+sensor-value style as the old logger, with `label` and `session_id` columns
+added. It does not clamp negative readings or calculate features. Preprocess
+the signed `hx1` through `hx10` values offline before training.
 
 ## Experimental pressure-distribution classifier
 
-`New/New.ino` reuses the synchronized 12-channel acquisition, runtime `CONFIG`
-pins, tare command, and `LABEL` protocol from `Parameters/Parameters.ino`. It
-does not use an HX711 library. Each sensor gets its own tare offset; the
-`SENSOR_SCALE` values in the sketch can convert tare-corrected counts to
-calibrated force units after known-weight calibration. Until those are set,
-measurements and the configurable noise threshold are in HX711 counts. The
-1 mm sensor-spacing values are placeholders; replace them with measured
-centre-to-centre distances before interpreting coordinates or distances.
+`New/New.ino` is the detection-only sketch. It reuses the synchronized
+10-channel acquisition, runtime `CONFIG` pins and tare command; it has no
+label or data-collection mode. Both sketches emit signed tare-corrected
+HX711 counts (`reading - tareOffset`) without scale, polarity, or negative
+value preprocessing. Keep the platform unloaded during tare. In `New.ino`,
+frames with any negative or non-finite reading are marked invalid for
+classification (`valid=0`, `predicted_class=-1`); the signed sensor readings
+are still printed unchanged. Preprocess the raw measurements later as needed.
+The zero classifier coefficients are placeholders, so predictions from valid
+frames are not trained.
 
 Compile and upload the new sketch:
 
@@ -115,45 +123,43 @@ arduino-cli compile --fqbn esp32:esp32:esp32 New/New.ino
 arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 New/New.ino
 ```
 
-Run `logger.py` with the same `--labeled-sessions` command shown above. The
-logger's CSV stores labeled, tare-corrected readings from all twelve sensors,
-which are the inputs needed to calculate and train the new features offline.
-The sketch also emits a `FRAME` CSV row per measurement containing validity,
-total force, effective sensor count, both centre coordinates, centre distance,
-two-cluster error in mm² and normalized form, cluster-force ratio, logistic
-score, fall probability, predicted class, label, and all twelve calibrated
-sensor forces. The existing logger ignores these `FRAME` rows; its sensor
-readings and labels remain suitable for recomputing the features during model
-training.
+Upload `Parameters/Parameters.ino` and use `logger.py --labeled-sessions` to
+collect both CSVs. The logger labels samples on the host, saves all sensor
+readings for plotting, and calculates `N_eff` and `centers_dist` for training.
+After training, upload `New/New.ino`; it only acquires pressure data and
+predicts a class.
 
 The logistic-regression coefficients are zero placeholders and must be trained
-from labeled experimental data before interpreting predictions. Set the sensor
-spacings, scale factors, threshold, feature switches, and trained coefficients
-in `New/New.ino` to match the acquisition and training setup. If Python training
-uses standardized features, convert the fitted coefficients back to the raw
-feature units before placing them in the sketch. Evaluate on separate sessions
-or participants; do not assume all falls or standing postures have one pressure
-shape.
-
-For training, collect representative, safely supervised sessions with `0` for
-standing and `1` for fall-state examples. The logger's `hx1` through `hx12`
-columns are tare-corrected counts; apply the same per-sensor scale factors,
-negative-value clamp, and minimum-force threshold used by the sketch. For each
-row, calculate the four features in this order:
-`N_eff`, `D12` in mm, normalized `E2`, and `R`. Exclude invalid zero-force rows.
-Fit binary logistic regression against the `label` column and validate using
-held-out sessions (not a random split of adjacent frames). If the training
-library standardizes feature `j` as `(x[j] - mean[j]) / scale[j]`, convert its
-fitted coefficients before copying them into the sketch:
+from labeled experimental data before interpreting predictions. The sigmoid
+uses two inputs, `N_eff` and `centers_dist` (distance in sensor-grid units):
 
 ```text
-w_raw[j] = w_standardized[j] / scale[j]
-b_raw = b_standardized - sum(w_standardized[j] * mean[j] / scale[j])
+P_fall = sigmoid(b + w1 * N_eff + w2 * centers_dist)
 ```
 
-Copy `b_raw` and the four `w_raw` values into the corresponding constants in
-`New/New.ino`. Use exactly the same spacing, force calibration, threshold, and
-feature definitions for training and on-device inference.
+Thus the model has three trained coefficients: bias `b`, weight `w1`, and
+weight `w2` (not two total coefficients). Fit against the `label` column using
+the existing `Classifier training.ipynb` or scikit-learn. Evaluate with
+held-out `session_id` groups rather than randomly splitting adjacent frames.
+First preprocess the raw `hx1` through `hx10` readings to calculate the two
+features. Then, after loading the processed data into a pandas DataFrame `df`:
+
+```text
+X = df[["Neff", "centers_dist"]]
+y = df["label"]
+```
+
+If features are standardized before fitting, convert the two weights back to
+raw units before copying them into `New/New.ino`:
+
+```text
+w_raw[j] = w_standardized[j] / scaler.scale_[j]
+b_raw = b_standardized - sum(w_standardized[j] * scaler.mean_[j] / scaler.scale_[j])
+```
+
+`E2_norm` and `R` are still calculated and printed by the detector for
+inspection, but they are not inputs to this two-feature sigmoid. Do not assume
+all falls or standing postures have one pressure shape.
 
 Run the host-side synthetic checks against the same feature implementation
 before connecting real sensors:
@@ -165,8 +171,8 @@ g++ -std=c++11 -Wall -Wextra -Werror \
 ```
 
 The tests print and check two separated equal loads, two close equal loads, a
-broad six-sensor region, a dominant load with a small secondary load, uniform
-force across all twelve sensors, zero force, and invalid readings.
+broad five-sensor region, a dominant load with a small secondary load, uniform
+force across all ten sensors, zero force, and invalid readings.
 
 ## Existing Arduino commands
 

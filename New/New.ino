@@ -14,43 +14,25 @@ int doutPins[N_SENSORS];
 bool configured = false;
 bool running = false;
 bool tareComplete = false;
-bool calibrationValid = true;
 char commandBuffer[COMMAND_BUFFER_SIZE];
 size_t commandLength = 0;
 
 uint32_t rawData[N_SENSORS];
 int32_t readings[N_SENSORS];
 int32_t tareOffsets[N_SENSORS];
-int trainingLabel = 0;
 
-// Use known-weight calibration to replace 1.0 with each sensor's conversion
-// factor. Until then, forces are in tare-corrected HX711 count units.
-constexpr float SENSOR_SCALE[N_SENSORS] = {
-    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
-    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-constexpr float MIN_FORCE_THRESHOLD = 0.0f;
-constexpr float SENSOR_SPACING_X_MM = 1.0f;  // PLACEHOLDER: set measured spacing.
-constexpr float SENSOR_SPACING_Y_MM = 1.0f;  // PLACEHOLDER: set measured spacing.
 constexpr int KMEANS_MAX_ITERATIONS = 20;
 
 // These are deliberately zero placeholders, not trained coefficients.
 // Train them from labeled measurements before using predictions.
 constexpr float CLASSIFIER_BIAS = 0.0f;
 constexpr float WEIGHT_EFFECTIVE_SENSORS = 0.0f;
-constexpr float WEIGHT_CENTER_DISTANCE_MM = 0.0f;
-constexpr float WEIGHT_TWO_CLUSTER_ERROR_NORMALIZED = 0.0f;
-constexpr float WEIGHT_CLUSTER_FORCE_RATIO = 0.0f;
+constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = 0.0f;
 constexpr float CLASSIFICATION_THRESHOLD = 0.5f;
 constexpr bool ENABLE_FEATURE_EFFECTIVE_SENSORS = true;
 constexpr bool ENABLE_FEATURE_CENTER_DISTANCE = true;
-constexpr bool ENABLE_FEATURE_TWO_CLUSTER_ERROR = true;
-constexpr bool ENABLE_FEATURE_CLUSTER_FORCE_RATIO = true;
 
-const pressure::FeatureConfig FEATURE_CONFIG = {
-    SENSOR_SPACING_X_MM,
-    SENSOR_SPACING_Y_MM,
-    MIN_FORCE_THRESHOLD,
-    KMEANS_MAX_ITERATIONS};
+const pressure::FeatureConfig FEATURE_CONFIG = {KMEANS_MAX_ITERATIONS};
 
 bool readAllSensors();
 bool averageReadings(float averages[N_SENSORS]);
@@ -110,13 +92,17 @@ void configurePins(int requestedClockPin,
     Serial.print(doutPins[i]);
   }
   Serial.println();
-  Serial.println(
-      "FRAME_HEADER,board_time_ms,valid,total_force,effective_sensors,"
-      "center1_x_mm,center1_y_mm,center2_x_mm,center2_y_mm,"
-      "center_distance_mm,two_cluster_error_mm2,"
+  Serial.print(
+      "DETECT_HEADER,board_time_ms,valid,total_force,effective_sensors,"
+      "center1_x_grid,center1_y_grid,center2_x_grid,center2_y_grid,"
+      "center_distance_grid_units,two_cluster_error_grid_units_squared,"
       "two_cluster_error_normalized,cluster_force_ratio,logistic_score,"
-      "fall_probability,predicted_class,label,F0,F1,F2,F3,F4,F5,F6,F7,F8,F9,"
-      "F10,F11");
+      "fall_probability,predicted_class");
+  for (int i = 0; i < N_SENSORS; ++i) {
+    Serial.print(",hx");
+    Serial.print(i + 1);
+  }
+  Serial.println();
 }
 
 void handleCommand(char *command) {
@@ -176,16 +162,11 @@ void handleCommand(char *command) {
       printError("NOT_CONFIGURED");
       return;
     }
-    if (!calibrationValid) {
-      printError("BAD_CALIBRATION,SCALE_FACTOR");
-      return;
-    }
     if (!tareComplete && !performTare()) {
       printError("TARE_NOT_READY");
       return;
     }
     running = true;
-    trainingLabel = 0;
     Serial.println("OK,START");
     return;
   }
@@ -193,23 +174,6 @@ void handleCommand(char *command) {
   if (strcmp(commandName, "STOP") == 0) {
     running = false;
     Serial.println("OK,STOP");
-    return;
-  }
-
-  if (strcmp(commandName, "LABEL") == 0) {
-    char *token = strtok(nullptr, " \t");
-    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_LABEL,ARGUMENT_COUNT");
-      return;
-    }
-    const int requestedLabel = atoi(token);
-    if (requestedLabel != 0 && requestedLabel != 1) {
-      printError("BAD_LABEL,RANGE");
-      return;
-    }
-    trainingLabel = requestedLabel;
-    Serial.print("OK,LABEL,");
-    Serial.println(trainingLabel);
     return;
   }
 
@@ -236,13 +200,6 @@ void readSerialCommands() {
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
-  for (int i = 0; i < N_SENSORS; ++i) {
-    if (!isfinite(SENSOR_SCALE[i]) || SENSOR_SCALE[i] <= 0.0f) {
-      calibrationValid = false;
-      Serial.print("ERR,BAD_SCALE_FACTOR,");
-      Serial.println(i);
-    }
-  }
 }
 
 bool waitForReady() {
@@ -331,32 +288,8 @@ void calibrateMeasurements(float forces[N_SENSORS]) {
   for (int i = 0; i < N_SENSORS; ++i) {
     const int64_t corrected =
         static_cast<int64_t>(readings[i]) - tareOffsets[i];
-    forces[i] = static_cast<float>(corrected) * SENSOR_SCALE[i];
+    forces[i] = static_cast<float>(corrected);
   }
-}
-
-float calculateLegacySpatialVariance(const float forces[N_SENSORS],
-                                     float totalForce) {
-  if (!(totalForce > 0.0f)) {
-    return 0.0f;
-  }
-
-  float centerX = 0.0f;
-  float centerY = 0.0f;
-  for (int i = 0; i < N_SENSORS; ++i) {
-    const float pressure = forces[i] / totalForce;
-    centerX += pressure * static_cast<float>(i % pressure::GRID_COLUMNS);
-    centerY += pressure * static_cast<float>(i / pressure::GRID_COLUMNS);
-  }
-
-  float variance = 0.0f;
-  for (int i = 0; i < N_SENSORS; ++i) {
-    const float pressure = forces[i] / totalForce;
-    const float dx = static_cast<float>(i % pressure::GRID_COLUMNS) - centerX;
-    const float dy = static_cast<float>(i / pressure::GRID_COLUMNS) - centerY;
-    variance += pressure * (dx * dx + dy * dy);
-  }
-  return variance;
 }
 
 float logisticProbability(float score) {
@@ -376,43 +309,16 @@ void classifyFall(const pressure::Features &features, float &score,
       score += WEIGHT_EFFECTIVE_SENSORS * features.effectiveSensors;
     }
     if (ENABLE_FEATURE_CENTER_DISTANCE) {
-      score += WEIGHT_CENTER_DISTANCE_MM * features.centerDistanceMm;
-    }
-    if (ENABLE_FEATURE_TWO_CLUSTER_ERROR) {
-      score += WEIGHT_TWO_CLUSTER_ERROR_NORMALIZED *
-               features.twoClusterErrorNormalized;
-    }
-    if (ENABLE_FEATURE_CLUSTER_FORCE_RATIO) {
-      score += WEIGHT_CLUSTER_FORCE_RATIO * features.clusterForceRatio;
+      score += WEIGHT_CENTER_DISTANCE_GRID_UNITS *
+               features.centerDistanceGridUnits;
     }
     probability = logisticProbability(score);
     classification = probability > CLASSIFICATION_THRESHOLD ? 1 : 0;
   } else {
-    score = 0.0f;
-    probability = 0.0f;
-    classification = 0;
+    score = NAN;
+    probability = NAN;
+    classification = -1;
   }
-}
-
-void printLegacyLoggerRows(const float forces[N_SENSORS],
-                           const pressure::Features &features) {
-  Serial.print("TRAIN,");
-  Serial.print(millis());
-  Serial.print(",");
-  Serial.print(features.valid ? features.effectiveSensors : 0.0f, 6);
-  Serial.print(",");
-  Serial.print(calculateLegacySpatialVariance(forces, features.totalForce), 6);
-  Serial.print(",");
-  Serial.println(trainingLabel);
-
-  Serial.print("DATA,");
-  Serial.print(millis());
-  for (int i = 0; i < N_SENSORS; ++i) {
-    Serial.print(",");
-    Serial.print(static_cast<long>(readings[i]) -
-                 static_cast<long>(tareOffsets[i]));
-  }
-  Serial.println();
 }
 
 void printClassificationResults(const float forces[N_SENSORS],
@@ -422,7 +328,7 @@ void printClassificationResults(const float forces[N_SENSORS],
   int classification;
   classifyFall(features, score, probability, classification);
 
-  Serial.print("FRAME,");
+  Serial.print("DETECT,");
   Serial.print(millis());
   Serial.print(",");
   Serial.print(features.valid ? 1 : 0);
@@ -439,9 +345,9 @@ void printClassificationResults(const float forces[N_SENSORS],
   Serial.print(",");
   Serial.print(features.centerY2, 3);
   Serial.print(",");
-  Serial.print(features.centerDistanceMm, 3);
+  Serial.print(features.centerDistanceGridUnits, 3);
   Serial.print(",");
-  Serial.print(features.twoClusterErrorMm2, 3);
+  Serial.print(features.twoClusterErrorGridUnitsSquared, 3);
   Serial.print(",");
   Serial.print(features.twoClusterErrorNormalized, 6);
   Serial.print(",");
@@ -452,8 +358,6 @@ void printClassificationResults(const float forces[N_SENSORS],
   Serial.print(probability, 6);
   Serial.print(",");
   Serial.print(classification);
-  Serial.print(",");
-  Serial.print(trainingLabel);
   for (int i = 0; i < N_SENSORS; ++i) {
     Serial.print(",");
     Serial.print(forces[i], 3);
@@ -478,6 +382,5 @@ void loop() {
   pressure::Features features{};
   pressure::calculateFeatures(unfilteredForces, forces, FEATURE_CONFIG,
                               features);
-  printLegacyLoggerRows(forces, features);
   printClassificationResults(forces, features);
 }

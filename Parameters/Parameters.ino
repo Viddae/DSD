@@ -1,7 +1,5 @@
 #include <Arduino.h>
-
-#define N_SENSORS 12
-#define GRID_COLUMNS 6
+#define N_SENSORS 10
 #define SERIAL_BAUD 115200
 #define COMMAND_BUFFER_SIZE 180
 #define TARE_SAMPLES 10
@@ -17,7 +15,6 @@ uint32_t rawData[N_SENSORS];
 int32_t readings[N_SENSORS];
 int32_t tareOffsets[N_SENSORS];
 bool tareComplete = false;
-int trainingLabel = 0;
 
 bool readAllSensors();
 bool averageReadings(float averages[N_SENSORS]);
@@ -147,7 +144,6 @@ void handleCommand(char *command) {
       return;
     }
     running = true;
-    trainingLabel = 0;
     Serial.println("OK,START");
     return;
   }
@@ -155,23 +151,6 @@ void handleCommand(char *command) {
   if (strcmp(commandName, "STOP") == 0) {
     running = false;
     Serial.println("OK,STOP");
-    return;
-  }
-
-  if (strcmp(commandName, "LABEL") == 0) {
-    char *token = strtok(nullptr, " \t");
-    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_LABEL,ARGUMENT_COUNT");
-      return;
-    }
-    int requestedLabel = atoi(token);
-    if (requestedLabel != 0 && requestedLabel != 1) {
-      printError("BAD_LABEL,RANGE");
-      return;
-    }
-    trainingLabel = requestedLabel;
-    Serial.print("OK,LABEL,");
-    Serial.println(trainingLabel);
     return;
   }
 
@@ -268,59 +247,12 @@ bool performTare() {
   return true;
 }
 
-void printTrainingFeatures() {
-  float force[N_SENSORS];
-  float pressure[N_SENSORS];
-  float totalForce = 0.0f;
-  float pressureSquaredSum = 0.0f;
-  float centerX = 0.0f;
-  float centerY = 0.0f;
-
-  for (int i = 0; i < N_SENSORS; i++) {
-    int64_t corrected =
-        (int64_t)readings[i] - (int64_t)tareOffsets[i];
-    if (corrected < 0) corrected = 0;
-    force[i] = (float)corrected;
-    totalForce += force[i];
+void calibrateMeasurements(float forces[N_SENSORS]) {
+  for (int i = 0; i < N_SENSORS; ++i) {
+    const int64_t corrected =
+        static_cast<int64_t>(readings[i]) - tareOffsets[i];
+    forces[i] = static_cast<float>(corrected);
   }
-
-  if (totalForce <= 0.0f) {
-    Serial.print("TRAIN,");
-    Serial.print(millis());
-    Serial.print(",0.000000,0.000000,");
-    Serial.println(trainingLabel);
-    return;
-  }
-
-  for (int i = 0; i < N_SENSORS; i++) {
-    pressure[i] = force[i] / totalForce;
-    pressureSquaredSum += pressure[i] * pressure[i];
-    int row = i / GRID_COLUMNS;
-    int column = i % GRID_COLUMNS;
-    centerX += pressure[i] * (float)column;
-    centerY += pressure[i] * (float)row;
-  }
-
-  float effectiveSensors =
-      pressureSquaredSum > 0.0f ? 1.0f / pressureSquaredSum : 0.0f;
-  float spatialVariance = 0.0f;
-
-  for (int i = 0; i < N_SENSORS; i++) {
-    int row = i / GRID_COLUMNS;
-    int column = i % GRID_COLUMNS;
-    float dx = (float)column - centerX;
-    float dy = (float)row - centerY;
-    spatialVariance += pressure[i] * (dx * dx + dy * dy);
-  }
-
-  Serial.print("TRAIN,");
-  Serial.print(millis());
-  Serial.print(",");
-  Serial.print(effectiveSensors, 6);
-  Serial.print(",");
-  Serial.print(spatialVariance, 6);
-  Serial.print(",");
-  Serial.println(trainingLabel);
 }
 
 void loop() {
@@ -328,13 +260,14 @@ void loop() {
   if (!running) return;
 
   if (readAllSensors()) {
-    printTrainingFeatures();
+    float forces[N_SENSORS];
+    calibrateMeasurements(forces);
 
     Serial.print("DATA,");
     Serial.print(millis());
     for (int i = 0; i < N_SENSORS; i++) {
       Serial.print(",");
-      Serial.print((long)readings[i] - (long)tareOffsets[i]);
+      Serial.print(forces[i], 3);
     }
     Serial.println();
   } else {
