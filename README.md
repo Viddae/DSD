@@ -149,14 +149,6 @@ X = df[["Neff", "centers_dist"]]
 y = df["label"]
 ```
 
-If features are standardized before fitting, convert the two weights back to
-raw units before copying them into `New/New.ino`:
-
-```text
-w_raw[j] = w_standardized[j] / scaler.scale_[j]
-b_raw = b_standardized - sum(w_standardized[j] * scaler.mean_[j] / scaler.scale_[j])
-```
-
 `E2_norm` and `R` are still calculated and printed by the detector for
 inspection, but they are not inputs to this two-feature sigmoid. Do not assume
 all falls or standing postures have one pressure shape.
