@@ -8,14 +8,17 @@ constexpr int SERIAL_BAUD = 115200;
 constexpr int TARE_SAMPLES = 10;
 constexpr int CLOCK_PIN = 15;
 constexpr unsigned long FALL_PERSISTENCE_MS = 6000UL;
-constexpr unsigned long STARTUP_TARE_DELAY_MS = 1000UL;
-constexpr unsigned long POST_TARE_DELAY_MS = 1000UL;
+constexpr unsigned long STAND_PERSISTENCE_MS = 3000UL;
+constexpr unsigned long STARTUP_DELAY_MS = 1000UL;
 
-constexpr int DOUT_PINS[N_SENSORS] = {16, 17, 5, 18, 21, 22, 33, 25, 26, 27};
-bool monitoring = false;
+constexpr int DOUT_PINS[N_SENSORS] = {16, 17, 5, 18, 21,
+                                      22, 33, 25, 26, 27};
+bool running = false;
 bool fallCandidateActive = false;  // "Suspected fall" state
 bool fallConfirmed = false;
+bool fallNoEvidenceActive = false;
 unsigned long fallCandidateSinceMs = 0;
+unsigned long fallNoEvidenceSinceMs = 0;
 
 uint32_t rawData[N_SENSORS];
 int32_t readings[N_SENSORS];
@@ -29,14 +32,16 @@ constexpr float OCCUPANCY_THRESHOLD_COUNTS = 20000.0f;
 constexpr float NOISE_THRESHOLD_COUNTS = 0.0f;
 
 // Logistic regression on raw features:
-//   u = b + w_N * N_eff + w_d * d
+//   u = b + w_N * N_eff + w_d * d + w_A * spatial_anisotropy
 //   P = 1 / (1 + e^-u)
-// These are placeholders, not trained values.
-constexpr float CLASSIFIER_BIAS = 0.0012f;
-constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.1056f;
-constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = 0.4811f;
+// The anisotropy weight is a placeholder until trained with labeled data.
+constexpr float CLASSIFIER_BIAS = -0.0245f;
+constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.2337f;
+constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = -0.0992f;
+constexpr float WEIGHT_SPATIAL_ANISOTROPY = 0.9057f;
 constexpr bool ENABLE_FEATURE_EFFECTIVE_SENSORS = true;
 constexpr bool ENABLE_FEATURE_CENTER_DISTANCE = true;
+constexpr bool ENABLE_FEATURE_SPATIAL_ANISOTROPY = true;
 
 // Smoothing and decision parameters (calibrate experimentally).
 // EMA: P_bar_k = lambda * P_k + (1 - lambda) * P_bar_(k-1). lambda = 1 disables it.
@@ -52,14 +57,6 @@ const pressure::FeatureConfig FEATURE_CONFIG = {KMEANS_MAX_ITERATIONS,
 bool readAllSensors();
 bool averageReadings(float averages[N_SENSORS]);
 bool performTare();
-
-void resetDetectionState() {
-  fallCandidateActive = false;
-  fallConfirmed = false;
-  fallCandidateSinceMs = 0;
-  smoothedInitialized = false;
-  smoothedProbability = NAN;
-}
 
 void printError(const char *reason) {
   Serial.print("ERR,");
@@ -77,16 +74,12 @@ void configurePins() {
 void setup() {
   Serial.begin(SERIAL_BAUD);
   configurePins();
-  delay(STARTUP_TARE_DELAY_MS);
-
+  delay(STARTUP_DELAY_MS);
   if (!performTare()) {
     printError("TARE_NOT_READY");
     return;
   }
-
-  delay(POST_TARE_DELAY_MS);
-  resetDetectionState();
-  monitoring = true;
+  running = true;
 }
 
 bool waitForReady() {
@@ -199,6 +192,9 @@ void classifyFall(const pressure::Features &features, float &score,
       score += WEIGHT_CENTER_DISTANCE_GRID_UNITS *
                features.centerDistanceGridUnits;
     }
+    if (ENABLE_FEATURE_SPATIAL_ANISOTROPY) {
+      score += WEIGHT_SPATIAL_ANISOTROPY * features.spatialAnisotropy;
+    }
     probability = logisticProbability(score);
   } else {
     score = NAN;
@@ -222,23 +218,54 @@ void updateSmoothedProbability(bool valid, float probability) {
   }
 }
 
+void resetDetectionState() {
+  fallCandidateActive = false;
+  fallConfirmed = false;
+  fallNoEvidenceActive = false;
+  fallCandidateSinceMs = 0;
+  fallNoEvidenceSinceMs = 0;
+  smoothedInitialized = false;
+  smoothedProbability = NAN;
+}
+
+bool hasOccupant(const float forces[N_SENSORS]) {
+  for (int i = 0; i < N_SENSORS; ++i) {
+    if (fabsf(forces[i]) > OCCUPANCY_THRESHOLD_COUNTS) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Single threshold + persistence:
 //  - not suspected: enter "Suspected fall" when P_bar >= THRESHOLD
 //  - suspected: leave "Suspected fall" when P_bar < THRESHOLD
 //  - confirm the fall after FALL_PERSISTENCE_MS.
-// A confirmed fall stays latched until an invalid/no-load frame or the next START.
+// A confirmed fall clears after FALL_PERSISTENCE_MS without fall evidence.
 bool updateFallPersistence(bool valid) {
+  const unsigned long now = millis();
+  const bool fallEvidence = valid && smoothedProbability >= THRESHOLD;
+
+  if (fallConfirmed) {
+    if (fallEvidence) {
+      fallNoEvidenceActive = false;
+      fallNoEvidenceSinceMs = 0;
+    } else if (!fallNoEvidenceActive) {
+      fallNoEvidenceActive = true;
+      fallNoEvidenceSinceMs = now;
+    } else if ((unsigned long)(now - fallNoEvidenceSinceMs) >=
+               STAND_PERSISTENCE_MS) {
+      resetDetectionState();
+    }
+    return fallConfirmed;
+  }
+
   if (!valid) {
     fallCandidateActive = false;
-    fallConfirmed = false;
     fallCandidateSinceMs = 0;
     return false;
   }
-  if (fallConfirmed) {
-    return true;
-  }
 
-  const unsigned long now = millis();
   if (!fallCandidateActive) {
     if (smoothedProbability >= THRESHOLD) {
       fallCandidateActive = true;
@@ -250,6 +277,8 @@ bool updateFallPersistence(bool valid) {
   } else if ((unsigned long)(now - fallCandidateSinceMs) >=
              FALL_PERSISTENCE_MS) {
     fallConfirmed = true;
+    fallCandidateActive = false;
+    fallCandidateSinceMs = 0;
   }
   return fallConfirmed;
 }
@@ -261,11 +290,17 @@ void printClassificationResults(const pressure::Features &features) {
   updateSmoothedProbability(features.valid, probability);
 
   const bool fallIsConfirmed = updateFallPersistence(features.valid);
-  Serial.println(fallIsConfirmed ? "FALL_CONFIRMED" : "FALL_NOT_CONFIRMED");
+  Serial.print(fallIsConfirmed ? "FALLEN," : "NOT_FALLEN,");
+  if (features.valid) {
+    Serial.print(probability * 100.0f, 2);
+    Serial.println("%");
+  } else {
+    Serial.println("N/A");
+  }
 }
 
 void loop() {
-  if (!monitoring) {
+  if (!running) {
     return;
   }
 
@@ -277,17 +312,9 @@ void loop() {
   float unfilteredForces[N_SENSORS];
   float forces[N_SENSORS];
   calibrateMeasurements(unfilteredForces);
-
-  bool occupied = false;
-  for (int i = 0; i < N_SENSORS; ++i) {
-    if (fabsf(unfilteredForces[i]) > OCCUPANCY_THRESHOLD_COUNTS) {
-      occupied = true;
-      break;
-    }
-  }
-  if (!occupied) {
+  if (!hasOccupant(unfilteredForces)) {
     resetDetectionState();
-    Serial.println("FALL_NOT_CONFIRMED");
+    Serial.println("NOT_FALLEN,0.00%");
     return;
   }
 

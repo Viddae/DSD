@@ -22,6 +22,7 @@ struct Features {
   bool valid;
   float totalForce;
   float effectiveSensors;
+  float spatialAnisotropy;
   float centerX1;
   float centerY1;
   float centerX2;
@@ -206,6 +207,7 @@ inline bool calculateFeatures(const float inputForces[SENSOR_COUNT],
                               float calibratedForces[SENSOR_COUNT],
                               const FeatureConfig &config, Features &features) {
   features = {};
+  features.spatialAnisotropy = NAN;
   float squaredForceSum = 0.0f;
   bool validInputs = true;
   const float threshold = config.noiseThreshold > 0.0f ? config.noiseThreshold
@@ -239,6 +241,35 @@ inline bool calculateFeatures(const float inputForces[SENSOR_COUNT],
   // normalized sensor forces: (sum f)^2 / sum f^2.
   features.effectiveSensors =
       (features.totalForce * features.totalForce) / squaredForceSum;
+
+  float meanX = 0.0f;
+  float meanY = 0.0f;
+  for (int i = 0; i < SENSOR_COUNT; ++i) {
+    const float weight = calibratedForces[i] / features.totalForce;
+    meanX += weight * static_cast<float>(i % GRID_COLUMNS);
+    meanY += weight * static_cast<float>(i / GRID_COLUMNS);
+  }
+
+  float covarianceXX = 0.0f;
+  float covarianceXY = 0.0f;
+  float covarianceYY = 0.0f;
+  for (int i = 0; i < SENSOR_COUNT; ++i) {
+    const float weight = calibratedForces[i] / features.totalForce;
+    const float dx = static_cast<float>(i % GRID_COLUMNS) - meanX;
+    const float dy = static_cast<float>(i / GRID_COLUMNS) - meanY;
+    covarianceXX += weight * dx * dx;
+    covarianceXY += weight * dx * dy;
+    covarianceYY += weight * dy * dy;
+  }
+
+  const float covarianceTrace = covarianceXX + covarianceYY;
+  if (covarianceTrace > 0.0f) {
+    const float eigenvalueDifference =
+        sqrtf((covarianceXX - covarianceYY) *
+                  (covarianceXX - covarianceYY) +
+              4.0f * covarianceXY * covarianceXY);
+    features.spatialAnisotropy = eigenvalueDifference / covarianceTrace;
+  }
 
   ClusterFit fit{};
   if (!fitTwoCenters(calibratedForces, config, fit)) {

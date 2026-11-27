@@ -170,13 +170,16 @@ force across all ten sensors, zero force, and invalid readings.
 
 `new_updated/new_updated.ino` uses clock GPIO 15 and DOUT GPIOs
 16, 17, 5, 18, 21, 22, 33, 25, 26, and 27, in sensor order. It configures
-these pins on boot, waits one second, tares using ten readings, then waits one
-more second before monitoring. Keep the platform empty during tare. No serial
-`CONFIG`, `TARE`, or `START` commands are needed; during monitoring, each
-measurement prints `FALL_CONFIRMED` or `FALL_NOT_CONFIRMED`.
-Fall classification is gated until at least one tare-corrected sensor reading
-has an absolute value greater than 20,000 counts; below that, any confirmed
-fall state is cleared and `FALL_NOT_CONFIRMED` is printed.
+these fixed pins on boot, waits one second, tares using ten readings, then
+starts monitoring immediately after a successful tare. Keep the platform
+empty during tare. No serial `CONFIG`, `TARE`, or `START` commands are needed;
+during monitoring, each measurement prints `FALLEN,<percentage>%` or
+`NOT_FALLEN,<percentage>%`, where the percentage is the current sigmoid fall
+probability. At least one tare-corrected sensor must exceed 20,000 counts in
+magnitude to enable fall detection; below that threshold it prints
+`NOT_FALLEN,0.00%` and clears the fall state. Invalid feature readings print
+`N/A` instead of a percentage. A confirmed fall returns to `NOT_FALLEN` after
+six seconds without fall evidence.
 
 ```bash
 arduino-cli compile --fqbn esp32:esp32:esp32 new_updated
