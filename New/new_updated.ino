@@ -32,14 +32,16 @@ constexpr int KMEANS_MAX_ITERATIONS = 20;
 constexpr float NOISE_THRESHOLD_COUNTS = 0.0f;
 
 // Logistic regression on raw features:
-//   u = b + w_N * N_eff + w_d * d
+//   u = b + w_N * N_eff + w_d * d + w_A * spatial_anisotropy
 //   P = 1 / (1 + e^-u)
-// These are placeholders, not trained values.
-constexpr float CLASSIFIER_BIAS = 0.0012f;
-constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.1056f;
-constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = 0.4811f;
+// The anisotropy weight is a placeholder until trained with labeled data.
+constexpr float CLASSIFIER_BIAS = -0.0245f;
+constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.2337f;
+constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = -0.0992f;
+constexpr float WEIGHT_SPATIAL_ANISOTROPY = 0.9057f;
 constexpr bool ENABLE_FEATURE_EFFECTIVE_SENSORS = true;
 constexpr bool ENABLE_FEATURE_CENTER_DISTANCE = true;
+constexpr bool ENABLE_FEATURE_SPATIAL_ANISOTROPY = true;
 
 // Smoothing and decision parameters (calibrate experimentally).
 // EMA: P_bar_k = lambda * P_k + (1 - lambda) * P_bar_(k-1). lambda = 1 disables it.
@@ -112,6 +114,7 @@ void configurePins(int requestedClockPin,
   Serial.println();
   Serial.print(
       "DETECT_HEADER,board_time_ms,valid,total_force,effective_sensors,"
+      "spatial_anisotropy,"
       "center1_x_grid,center1_y_grid,center2_x_grid,center2_y_grid,"
       "center_distance_grid_units,two_cluster_error_grid_units_squared,"
       "two_cluster_error_normalized,cluster_force_ratio,logistic_score,"
@@ -336,6 +339,9 @@ void classifyFall(const pressure::Features &features, float &score,
       score += WEIGHT_CENTER_DISTANCE_GRID_UNITS *
                features.centerDistanceGridUnits;
     }
+    if (ENABLE_FEATURE_SPATIAL_ANISOTROPY) {
+      score += WEIGHT_SPATIAL_ANISOTROPY * features.spatialAnisotropy;
+    }
     probability = logisticProbability(score);
   } else {
     score = NAN;
@@ -412,6 +418,8 @@ void printClassificationResults(const float forces[N_SENSORS],
   Serial.print(features.totalForce, 3);
   Serial.print(",");
   Serial.print(features.effectiveSensors, 6);
+  Serial.print(",");
+  Serial.print(features.spatialAnisotropy, 6);
   Serial.print(",");
   Serial.print(features.centerX1, 3);
   Serial.print(",");
