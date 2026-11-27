@@ -166,6 +166,27 @@ The tests print and check two separated equal loads, two close equal loads, a
 broad five-sensor region, a dominant load with a small secondary load, uniform
 force across all ten sensors, zero force, and invalid readings.
 
+## Fixed-pin fall detector
+
+`new_updated/new_updated.ino` uses clock GPIO 15 and DOUT GPIOs
+16, 17, 5, 18, 21, 22, 33, 25, 26, and 27, in sensor order. It configures
+these pins on boot, waits one second, tares using ten readings, then waits one
+more second before monitoring. Keep the platform empty during tare. No serial
+`CONFIG`, `TARE`, or `START` commands are needed; during monitoring, each
+measurement prints `FALL_CONFIRMED` or `FALL_NOT_CONFIRMED`.
+Fall classification is gated until at least one tare-corrected sensor reading
+has an absolute value greater than 20,000 counts; below that, any confirmed
+fall state is cleared and `FALL_NOT_CONFIRMED` is printed.
+
+```bash
+arduino-cli compile --fqbn esp32:esp32:esp32 new_updated
+arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 new_updated
+arduino-cli monitor -p /dev/ttyUSB0 --config baudrate=115200
+```
+
+If tare fails, the sketch prints `ERR,TARE_NOT_READY` and does not start
+monitoring.
+
 ## Existing Arduino commands
 
 To move into the Python environment: `source venv/bin/activate`.

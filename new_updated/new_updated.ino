@@ -1,0 +1,298 @@
+#include <Arduino.h>
+#include <math.h>
+
+#include "pressure_features_update.h"
+
+constexpr int N_SENSORS = pressure::SENSOR_COUNT;
+constexpr int SERIAL_BAUD = 115200;
+constexpr int TARE_SAMPLES = 10;
+constexpr int CLOCK_PIN = 15;
+constexpr unsigned long FALL_PERSISTENCE_MS = 6000UL;
+constexpr unsigned long STARTUP_TARE_DELAY_MS = 1000UL;
+constexpr unsigned long POST_TARE_DELAY_MS = 1000UL;
+
+constexpr int DOUT_PINS[N_SENSORS] = {16, 17, 5, 18, 21, 22, 33, 25, 26, 27};
+bool monitoring = false;
+bool fallCandidateActive = false;  // "Suspected fall" state
+bool fallConfirmed = false;
+unsigned long fallCandidateSinceMs = 0;
+
+uint32_t rawData[N_SENSORS];
+int32_t readings[N_SENSORS];
+int32_t tareOffsets[N_SENSORS];
+
+constexpr int KMEANS_MAX_ITERATIONS = 20;
+constexpr float OCCUPANCY_THRESHOLD_COUNTS = 20000.0f;
+
+// Readings with |value| below this (in ADC counts, after tare) are set to 0.
+// Set it just above the noise floor of your sensors. 0 disables the deadband.
+constexpr float NOISE_THRESHOLD_COUNTS = 0.0f;
+
+// Logistic regression on raw features:
+//   u = b + w_N * N_eff + w_d * d
+//   P = 1 / (1 + e^-u)
+// These are placeholders, not trained values.
+constexpr float CLASSIFIER_BIAS = 0.0012f;
+constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.1056f;
+constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = 0.4811f;
+constexpr bool ENABLE_FEATURE_EFFECTIVE_SENSORS = true;
+constexpr bool ENABLE_FEATURE_CENTER_DISTANCE = true;
+
+// Smoothing and decision parameters (calibrate experimentally).
+// EMA: P_bar_k = lambda * P_k + (1 - lambda) * P_bar_(k-1). lambda = 1 disables it.
+constexpr float SMOOTHING_LAMBDA = 0.2f;
+constexpr float THRESHOLD = 0.4f;  // classify fall when P_bar >= THRESHOLD
+
+float smoothedProbability = NAN;
+bool smoothedInitialized = false;
+
+const pressure::FeatureConfig FEATURE_CONFIG = {KMEANS_MAX_ITERATIONS,
+                                                NOISE_THRESHOLD_COUNTS};
+
+bool readAllSensors();
+bool averageReadings(float averages[N_SENSORS]);
+bool performTare();
+
+void resetDetectionState() {
+  fallCandidateActive = false;
+  fallConfirmed = false;
+  fallCandidateSinceMs = 0;
+  smoothedInitialized = false;
+  smoothedProbability = NAN;
+}
+
+void printError(const char *reason) {
+  Serial.print("ERR,");
+  Serial.println(reason);
+}
+
+void configurePins() {
+  for (int i = 0; i < N_SENSORS; ++i) {
+    pinMode(DOUT_PINS[i], INPUT);
+  }
+  pinMode(CLOCK_PIN, OUTPUT);
+  digitalWrite(CLOCK_PIN, LOW);
+}
+
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+  configurePins();
+  delay(STARTUP_TARE_DELAY_MS);
+
+  if (!performTare()) {
+    printError("TARE_NOT_READY");
+    return;
+  }
+
+  delay(POST_TARE_DELAY_MS);
+  resetDetectionState();
+  monitoring = true;
+}
+
+bool waitForReady() {
+  const unsigned long startTime = millis();
+  while (true) {
+    bool allReady = true;
+    for (int i = 0; i < N_SENSORS; ++i) {
+      if (digitalRead(DOUT_PINS[i]) != LOW) {
+        allReady = false;
+        break;
+      }
+    }
+    if (allReady) {
+      return true;
+    }
+    if (millis() - startTime > 1000) {
+      return false;
+    }
+  }
+}
+
+bool readAllSensors() {
+  if (!waitForReady()) {
+    return false;
+  }
+
+  for (int i = 0; i < N_SENSORS; ++i) {
+    rawData[i] = 0;
+  }
+
+  for (int bit = 0; bit < 24; ++bit) {
+    digitalWrite(CLOCK_PIN, HIGH);
+    delayMicroseconds(1);
+    for (int i = 0; i < N_SENSORS; ++i) {
+      rawData[i] =
+          (rawData[i] << 1) |
+          (digitalRead(DOUT_PINS[i]) == HIGH ? 1UL : 0UL);
+    }
+    digitalWrite(CLOCK_PIN, LOW);
+    delayMicroseconds(1);
+  }
+
+  digitalWrite(CLOCK_PIN, HIGH);
+  delayMicroseconds(1);
+  digitalWrite(CLOCK_PIN, LOW);
+
+  for (int i = 0; i < N_SENSORS; ++i) {
+    if (rawData[i] & 0x800000UL) {
+      readings[i] = static_cast<int32_t>(rawData[i] | 0xFF000000UL);
+    } else {
+      readings[i] = static_cast<int32_t>(rawData[i]);
+    }
+  }
+  return true;
+}
+
+bool averageReadings(float averages[N_SENSORS]) {
+  int64_t totals[N_SENSORS] = {0};
+  for (int sample = 0; sample < TARE_SAMPLES; ++sample) {
+    if (!readAllSensors()) {
+      return false;
+    }
+    for (int i = 0; i < N_SENSORS; ++i) {
+      totals[i] += readings[i];
+    }
+  }
+  for (int i = 0; i < N_SENSORS; ++i) {
+    averages[i] = static_cast<float>(totals[i]) / TARE_SAMPLES;
+  }
+  return true;
+}
+
+bool performTare() {
+  float averages[N_SENSORS];
+  if (!averageReadings(averages)) {
+    return false;
+  }
+  for (int i = 0; i < N_SENSORS; ++i) {
+    tareOffsets[i] = static_cast<int32_t>(averages[i]);
+  }
+  return true;
+}
+
+void calibrateMeasurements(float forces[N_SENSORS]) {
+  for (int i = 0; i < N_SENSORS; ++i) {
+    const int64_t corrected =
+        static_cast<int64_t>(readings[i]) - tareOffsets[i];
+    forces[i] = static_cast<float>(corrected);
+  }
+}
+
+float logisticProbability(float score) {
+  if (score >= 0.0f) {
+    const float exponential = expf(-score);
+    return 1.0f / (1.0f + exponential);
+  }
+  const float exponential = expf(score);
+  return exponential / (1.0f + exponential);
+}
+
+// Instantaneous score u and probability P for the current frame.
+void classifyFall(const pressure::Features &features, float &score,
+                  float &probability) {
+  if (features.valid) {
+    score = CLASSIFIER_BIAS;
+    if (ENABLE_FEATURE_EFFECTIVE_SENSORS) {
+      score += WEIGHT_EFFECTIVE_SENSORS * features.effectiveSensors;
+    }
+    if (ENABLE_FEATURE_CENTER_DISTANCE) {
+      score += WEIGHT_CENTER_DISTANCE_GRID_UNITS *
+               features.centerDistanceGridUnits;
+    }
+    probability = logisticProbability(score);
+  } else {
+    score = NAN;
+    probability = NAN;
+  }
+}
+
+// Exponential moving average of P. An invalid frame restarts the average.
+void updateSmoothedProbability(bool valid, float probability) {
+  if (!valid) {
+    smoothedInitialized = false;
+    smoothedProbability = NAN;
+    return;
+  }
+  if (!smoothedInitialized) {
+    smoothedProbability = probability;
+    smoothedInitialized = true;
+  } else {
+    smoothedProbability = SMOOTHING_LAMBDA * probability +
+                          (1.0f - SMOOTHING_LAMBDA) * smoothedProbability;
+  }
+}
+
+// Single threshold + persistence:
+//  - not suspected: enter "Suspected fall" when P_bar >= THRESHOLD
+//  - suspected: leave "Suspected fall" when P_bar < THRESHOLD
+//  - confirm the fall after FALL_PERSISTENCE_MS.
+// A confirmed fall stays latched until an invalid/no-load frame or the next START.
+bool updateFallPersistence(bool valid) {
+  if (!valid) {
+    fallCandidateActive = false;
+    fallConfirmed = false;
+    fallCandidateSinceMs = 0;
+    return false;
+  }
+  if (fallConfirmed) {
+    return true;
+  }
+
+  const unsigned long now = millis();
+  if (!fallCandidateActive) {
+    if (smoothedProbability >= THRESHOLD) {
+      fallCandidateActive = true;
+      fallCandidateSinceMs = now;
+    }
+  } else if (smoothedProbability < THRESHOLD) {
+    fallCandidateActive = false;
+    fallCandidateSinceMs = 0;
+  } else if ((unsigned long)(now - fallCandidateSinceMs) >=
+             FALL_PERSISTENCE_MS) {
+    fallConfirmed = true;
+  }
+  return fallConfirmed;
+}
+
+void printClassificationResults(const pressure::Features &features) {
+  float score;
+  float probability;
+  classifyFall(features, score, probability);
+  updateSmoothedProbability(features.valid, probability);
+
+  const bool fallIsConfirmed = updateFallPersistence(features.valid);
+  Serial.println(fallIsConfirmed ? "FALL_CONFIRMED" : "FALL_NOT_CONFIRMED");
+}
+
+void loop() {
+  if (!monitoring) {
+    return;
+  }
+
+  if (!readAllSensors()) {
+    Serial.println("ERR,NOT_READY");
+    return;
+  }
+
+  float unfilteredForces[N_SENSORS];
+  float forces[N_SENSORS];
+  calibrateMeasurements(unfilteredForces);
+
+  bool occupied = false;
+  for (int i = 0; i < N_SENSORS; ++i) {
+    if (fabsf(unfilteredForces[i]) > OCCUPANCY_THRESHOLD_COUNTS) {
+      occupied = true;
+      break;
+    }
+  }
+  if (!occupied) {
+    resetDetectionState();
+    Serial.println("FALL_NOT_CONFIRMED");
+    return;
+  }
+
+  pressure::Features features{};
+  pressure::calculateFeatures(unfilteredForces, forces, FEATURE_CONFIG,
+                              features);
+  printClassificationResults(features);
+}
