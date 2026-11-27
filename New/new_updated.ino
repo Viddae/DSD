@@ -35,17 +35,16 @@ constexpr float NOISE_THRESHOLD_COUNTS = 0.0f;
 //   u = b + w_N * N_eff + w_d * d
 //   P = 1 / (1 + e^-u)
 // These are placeholders, not trained values.
-constexpr float CLASSIFIER_BIAS = 0.0f;
-constexpr float WEIGHT_EFFECTIVE_SENSORS = 0.0f;
-constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = 0.0f;
+constexpr float CLASSIFIER_BIAS = 0.0012f;
+constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.1056f;
+constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = 0.4811f;
 constexpr bool ENABLE_FEATURE_EFFECTIVE_SENSORS = true;
 constexpr bool ENABLE_FEATURE_CENTER_DISTANCE = true;
 
 // Smoothing and decision parameters (calibrate experimentally).
 // EMA: P_bar_k = lambda * P_k + (1 - lambda) * P_bar_(k-1). lambda = 1 disables it.
-constexpr float SMOOTHING_LAMBDA = 0.3f;
-constexpr float THRESHOLD_HIGH = 0.7f;  // enter "Suspected fall"
-constexpr float THRESHOLD_LOW = 0.4f;   // leave "Suspected fall" (< THRESHOLD_HIGH)
+constexpr float SMOOTHING_LAMBDA = 0.2f;
+constexpr float THRESHOLD = 0.4f;  // classify fall when P_bar >= THRESHOLD
 
 float smoothedProbability = NAN;
 bool smoothedInitialized = false;
@@ -360,10 +359,10 @@ void updateSmoothedProbability(bool valid, float probability) {
   }
 }
 
-// Hysteresis (two thresholds) + persistence:
-//  - not suspected: enter "Suspected fall" when P_bar > THRESHOLD_HIGH
-//  - suspected: go back when P_bar < THRESHOLD_LOW, otherwise confirm the fall
-//    after FALL_PERSISTENCE_MS. An invalid frame cancels the suspicion.
+// Single threshold + persistence:
+//  - not suspected: enter "Suspected fall" when P_bar >= THRESHOLD
+//  - suspected: leave "Suspected fall" when P_bar < THRESHOLD
+//  - confirm the fall after FALL_PERSISTENCE_MS.
 // A confirmed fall stays latched until the next START.
 bool updateFallPersistence(bool valid) {
   if (fallConfirmed) {
@@ -377,11 +376,11 @@ bool updateFallPersistence(bool valid) {
 
   const unsigned long now = millis();
   if (!fallCandidateActive) {
-    if (smoothedProbability > THRESHOLD_HIGH) {
+    if (smoothedProbability >= THRESHOLD) {
       fallCandidateActive = true;
       fallCandidateSinceMs = now;
     }
-  } else if (smoothedProbability < THRESHOLD_LOW) {
+  } else if (smoothedProbability < THRESHOLD) {
     fallCandidateActive = false;
     fallCandidateSinceMs = 0;
   } else if ((unsigned long)(now - fallCandidateSinceMs) >=
