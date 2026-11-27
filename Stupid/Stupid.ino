@@ -1,17 +1,16 @@
 #include <Arduino.h>
 
-#define N_SENSORS 12
+#define N_SENSORS 10
 #define SERIAL_BAUD 115200
 #define COMMAND_BUFFER_SIZE 180
 #define TARE_SAMPLES 10
-#define FALL_GRID_COLUMNS 6
+#define FALL_GRID_COLUMNS 5
 #define FALL_GRID_ROWS 2
 
-#define FALL_ACTIVATION_THRESHOLD 20000
 #define FALL_SENSOR_THRESHOLD 2000
-#define FALL_PERSISTENCE_MS 3000
-#define FALL_PROBABILITY_HIGH 0.60f
-#define FALL_PROBABILITY_LOW 0.30f
+#define FALL_SENSOR_RELEASE_THRESHOLD 1500
+#define FALL_SENSOR_MEDIAN_SAMPLES 3
+#define FALL_PERSISTENCE_MS 6000UL
 #define FALL_SMOOTHING 0.35f
 
 enum FallState {
@@ -32,21 +31,23 @@ uint32_t rawData[N_SENSORS];
 int32_t readings[N_SENSORS];
 int32_t tareOffsets[N_SENSORS];
 bool tareComplete = false;
+int32_t sensorForceHistory[N_SENSORS][FALL_SENSOR_MEDIAN_SAMPLES] = {};
+uint8_t sensorHistoryIndex = 0;
+bool activeSensors[N_SENSORS] = {};
 
 FallState fallState = FALL_IDLE;
 float smoothedFallProbability = 0.0f;
 unsigned long suspectedSinceMs = 0;
 unsigned long lastDataMs = 0;
-int32_t activationThreshold = FALL_ACTIVATION_THRESHOLD;
 int32_t sensorThreshold = FALL_SENSOR_THRESHOLD;
+int32_t sensorReleaseThreshold = FALL_SENSOR_RELEASE_THRESHOLD;
 unsigned long persistenceThresholdMs = FALL_PERSISTENCE_MS;
-float probabilityHigh = FALL_PROBABILITY_HIGH;
-float probabilityLow = FALL_PROBABILITY_LOW;
 float smoothingAlpha = FALL_SMOOTHING;
 
 bool readAllSensors();
 bool averageReadings(float averages[N_SENSORS]);
 bool performTare();
+void resetSensorFilter();
 void updateFallDetection();
 void printFallStatus();
 
@@ -181,6 +182,7 @@ void handleCommand(char *command) {
     fallState = FALL_IDLE;
     smoothedFallProbability = 0.0f;
     suspectedSinceMs = 0;
+    resetSensorFilter();
     Serial.println("OK,START");
     return;
   }
@@ -191,29 +193,34 @@ void handleCommand(char *command) {
     return;
   }
 
-  if (strcmp(commandName, "SET_ACTIVATION") == 0) {
-    char *token = strtok(nullptr, " \t");
-    if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_ACTIVATION,ARGUMENT_COUNT");
-      return;
-    }
-    activationThreshold = atol(token);
-    if (activationThreshold < 0) activationThreshold = 0;
-    Serial.print("OK,SET_ACTIVATION,");
-    Serial.println(activationThreshold);
-    return;
-  }
-
   if (strcmp(commandName, "SET_SENSOR") == 0) {
     char *token = strtok(nullptr, " \t");
+    char *releaseToken = strtok(nullptr, " \t");
     if (token == nullptr || strtok(nullptr, " \t") != nullptr) {
       printError("BAD_SENSOR,ARGUMENT_COUNT");
       return;
     }
-    sensorThreshold = atol(token);
-    if (sensorThreshold < 0) sensorThreshold = 0;
+
+    const long requestedThreshold = atol(token);
+    const long requestedRelease = releaseToken == nullptr
+                                      ? static_cast<long>(
+                                            (static_cast<int64_t>(
+                                                 requestedThreshold) *
+                                             3) /
+                                            4)
+                                      : atol(releaseToken);
+    if (requestedThreshold <= 0 || requestedRelease < 0 ||
+        requestedRelease >= requestedThreshold) {
+      printError("BAD_SENSOR,RANGE");
+      return;
+    }
+
+    sensorThreshold = static_cast<int32_t>(requestedThreshold);
+    sensorReleaseThreshold = static_cast<int32_t>(requestedRelease);
     Serial.print("OK,SET_SENSOR,");
-    Serial.println(sensorThreshold);
+    Serial.print(sensorThreshold);
+    Serial.print(",");
+    Serial.println(sensorReleaseThreshold);
     return;
   }
 
@@ -226,30 +233,6 @@ void handleCommand(char *command) {
     persistenceThresholdMs = (unsigned long)max((long)0, atol(token));
     Serial.print("OK,SET_PERSIST,");
     Serial.println(persistenceThresholdMs);
-    return;
-  }
-
-  if (strcmp(commandName, "SET_THRESHOLDS") == 0) {
-    char *highToken = strtok(nullptr, " \t");
-    char *lowToken = strtok(nullptr, " \t");
-    if (highToken == nullptr || lowToken == nullptr ||
-        strtok(nullptr, " \t") != nullptr) {
-      printError("BAD_THRESHOLDS,ARGUMENT_COUNT");
-      return;
-    }
-    float requestedHigh = atof(highToken);
-    float requestedLow = atof(lowToken);
-    if (requestedHigh <= 0.0f || requestedHigh >= 1.0f ||
-        requestedLow <= 0.0f || requestedLow >= requestedHigh) {
-      printError("BAD_THRESHOLDS,RANGE");
-      return;
-    }
-    probabilityHigh = requestedHigh;
-    probabilityLow = requestedLow;
-    Serial.print("OK,SET_THRESHOLDS,");
-    Serial.print(probabilityHigh, 2);
-    Serial.print(",");
-    Serial.println(probabilityLow, 2);
     return;
   }
 
@@ -321,7 +304,7 @@ void setup() {
 }
 
 // ------------------------------------------------
-// Wait until all 12 HX711 are ready
+// Wait until all 10 HX711 are ready
 // ------------------------------------------------
 bool waitForReady() {
 
@@ -359,7 +342,7 @@ bool waitForReady() {
 }
 
 // ------------------------------------------------
-// Synchronous reading of all 12 HX711
+// Synchronous reading of all 10 HX711
 // ------------------------------------------------
 bool readAllSensors() {
 
@@ -372,7 +355,7 @@ bool readAllSensors() {
     rawData[i] = 0;
   }
 
-  // Read 24 bits from all 12 sensors
+  // Read 24 bits from all 10 sensors
   for (int bit = 0; bit < 24; bit++) {
 
     digitalWrite(clockPin, HIGH);
@@ -449,14 +432,9 @@ void printFallStatus() {
   Serial.println();
 }
 
-static int countActiveFootClusters(const int32_t force[N_SENSORS],
-                                   bool active[N_SENSORS]) {
+static int countActiveFootClusters(const bool active[N_SENSORS]) {
   bool visited[N_SENSORS] = {false};
   int clusters = 0;
-
-  for (int i = 0; i < N_SENSORS; i++) {
-    active[i] = force[i] >= sensorThreshold;
-  }
 
   for (int i = 0; i < N_SENSORS; i++) {
     if (!active[i] || visited[i]) continue;
@@ -493,65 +471,84 @@ static int countActiveFootClusters(const int32_t force[N_SENSORS],
   return clusters;
 }
 
-void updateFallDetection() {
-  int32_t force[N_SENSORS];
-  int64_t totalForce = 0;
+static int32_t medianOfThree(int32_t first, int32_t second, int32_t third) {
+  if (first > second) {
+    const int32_t temporary = first;
+    first = second;
+    second = temporary;
+  }
+  if (second > third) {
+    const int32_t temporary = second;
+    second = third;
+    third = temporary;
+  }
+  if (first > second) {
+    const int32_t temporary = first;
+    first = second;
+    second = temporary;
+  }
+  return second;
+}
 
+void resetSensorFilter() {
+  sensorHistoryIndex = 0;
+  for (int i = 0; i < N_SENSORS; i++) {
+    activeSensors[i] = false;
+    for (int sample = 0; sample < FALL_SENSOR_MEDIAN_SAMPLES; sample++) {
+      sensorForceHistory[i][sample] = 0;
+    }
+  }
+}
+
+void updateFallDetection() {
   for (int i = 0; i < N_SENSORS; i++) {
     int32_t corrected = (int32_t)((int64_t)readings[i] -
                                   (int64_t)tareOffsets[i]);
     if (corrected < 0) corrected = 0;
-    force[i] = corrected;
-    totalForce += corrected;
-  }
 
-  unsigned long now = millis();
-  if (totalForce < activationThreshold) {
-    if (fallState != FALL_IDLE) {
-      fallState = FALL_IDLE;
-      smoothedFallProbability = 0.0f;
-      suspectedSinceMs = 0;
-      printFallStatus();
+    sensorForceHistory[i][sensorHistoryIndex] = corrected;
+    const int32_t filteredForce = medianOfThree(
+        sensorForceHistory[i][0], sensorForceHistory[i][1],
+        sensorForceHistory[i][2]);
+    if (!activeSensors[i] && filteredForce >= sensorThreshold) {
+      activeSensors[i] = true;
+    } else if (activeSensors[i] && filteredForce < sensorReleaseThreshold) {
+      activeSensors[i] = false;
     }
-    return;
   }
+  sensorHistoryIndex =
+      (sensorHistoryIndex + 1) % FALL_SENSOR_MEDIAN_SAMPLES;
 
-  if (fallState == FALL_IDLE) {
-    fallState = FALL_MONITORING;
-    smoothedFallProbability = 0.0f;
-    printFallStatus();
-  }
-
-  if (fallState == FALL_CONFIRMED) return;
-
-  bool active[N_SENSORS];
-  int footClusters = countActiveFootClusters(force, active);
-
-  // Exactly two separated active clusters is the standing signature.
-  // Every other activated distribution is anomalous and becomes a fall candidate.
-  float rawFallProbability = (footClusters == 2) ? 0.05f : 0.95f;
+  int footClusters = countActiveFootClusters(activeSensors);
+  // Two groups is normal; every other count must persist to trigger a fall.
+  const bool fallCandidate = footClusters != 2;
+  const float rawFallProbability = fallCandidate ? 0.95f : 0.05f;
   smoothedFallProbability =
       smoothingAlpha * rawFallProbability +
       (1.0f - smoothingAlpha) * smoothedFallProbability;
 
-  if (fallState == FALL_MONITORING &&
-      smoothedFallProbability >= probabilityHigh) {
-    fallState = FALL_SUSPECTED;
-    suspectedSinceMs = now;
-    printFallStatus();
-  }
+  if (fallState == FALL_CONFIRMED) return;
 
-  if (fallState == FALL_SUSPECTED) {
-    if (smoothedFallProbability <= probabilityLow) {
-      fallState = FALL_MONITORING;
-      suspectedSinceMs = 0;
+  const unsigned long now = millis();
+  if (fallCandidate) {
+    if (fallState != FALL_SUSPECTED) {
+      fallState = FALL_SUSPECTED;
+      suspectedSinceMs = now;
       printFallStatus();
     } else if ((unsigned long)(now - suspectedSinceMs) >=
                persistenceThresholdMs) {
       fallState = FALL_CONFIRMED;
       printFallStatus();
+      Serial.println("fall");
       Serial.println("ALERT,FALL_CONFIRMED");
     }
+  } else {
+    if (fallState != FALL_MONITORING) {
+      fallState = FALL_MONITORING;
+      suspectedSinceMs = 0;
+      printFallStatus();
+    }
+    Serial.println("0");
   }
 }
 

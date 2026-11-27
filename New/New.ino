@@ -8,12 +8,16 @@ constexpr int N_SENSORS = pressure::SENSOR_COUNT;
 constexpr int SERIAL_BAUD = 115200;
 constexpr int COMMAND_BUFFER_SIZE = 180;
 constexpr int TARE_SAMPLES = 10;
+constexpr unsigned long FALL_PERSISTENCE_MS = 6000UL;
 
 int clockPin = -1;
 int doutPins[N_SENSORS];
 bool configured = false;
 bool running = false;
 bool tareComplete = false;
+bool fallCandidateActive = false;
+bool fallConfirmed = false;
+unsigned long fallCandidateSinceMs = 0;
 char commandBuffer[COMMAND_BUFFER_SIZE];
 size_t commandLength = 0;
 
@@ -97,7 +101,7 @@ void configurePins(int requestedClockPin,
       "center1_x_grid,center1_y_grid,center2_x_grid,center2_y_grid,"
       "center_distance_grid_units,two_cluster_error_grid_units_squared,"
       "two_cluster_error_normalized,cluster_force_ratio,logistic_score,"
-      "fall_probability,predicted_class");
+      "fall_probability,predicted_class,fall_confirmed");
   for (int i = 0; i < N_SENSORS; ++i) {
     Serial.print(",hx");
     Serial.print(i + 1);
@@ -167,6 +171,9 @@ void handleCommand(char *command) {
       return;
     }
     running = true;
+    fallCandidateActive = false;
+    fallConfirmed = false;
+    fallCandidateSinceMs = 0;
     Serial.println("OK,START");
     return;
   }
@@ -321,12 +328,38 @@ void classifyFall(const pressure::Features &features, float &score,
   }
 }
 
+bool updateFallPersistence(int classification) {
+  if (fallConfirmed) {
+    return true;
+  }
+  if (classification != 1) {
+    fallCandidateActive = false;
+    fallCandidateSinceMs = 0;
+    return false;
+  }
+
+  const unsigned long now = millis();
+  if (!fallCandidateActive) {
+    fallCandidateActive = true;
+    fallCandidateSinceMs = now;
+  } else if ((unsigned long)(now - fallCandidateSinceMs) >=
+             FALL_PERSISTENCE_MS) {
+    fallConfirmed = true;
+  }
+  return fallConfirmed;
+}
+
 void printClassificationResults(const float forces[N_SENSORS],
                                 const pressure::Features &features) {
   float score;
   float probability;
   int classification;
   classifyFall(features, score, probability, classification);
+  const bool wasFallConfirmed = fallConfirmed;
+  const bool fallIsConfirmed = updateFallPersistence(classification);
+  if (!wasFallConfirmed && fallIsConfirmed) {
+    Serial.println("ALERT,FALL_CONFIRMED");
+  }
 
   Serial.print("DETECT,");
   Serial.print(millis());
@@ -358,6 +391,8 @@ void printClassificationResults(const float forces[N_SENSORS],
   Serial.print(probability, 6);
   Serial.print(",");
   Serial.print(classification);
+  Serial.print(",");
+  Serial.print(fallIsConfirmed ? 1 : 0);
   for (int i = 0; i < N_SENSORS; ++i) {
     Serial.print(",");
     Serial.print(forces[i], 3);
