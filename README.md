@@ -1,5 +1,24 @@
 # DSD
 
+## Setup
+
+Install `arduino-cli`, the ESP32 Arduino core, and Python 3. From the
+repository root, install the Python packages used by the logger, plots, and
+training notebooks:
+
+```bash
+arduino-cli core update-index
+arduino-cli core install esp32:esp32
+
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install pyserial matplotlib jupyter pandas numpy scikit-learn statsmodels seaborn
+```
+
+The examples use the ESP32 DevKit FQBN `esp32:esp32:esp32`. Replace the
+example serial port with the port assigned to your board. On Windows/WSL, see
+the USB passthrough steps below.
+
 ## 10-channel ESP32 acquisition
 
 Use `Parameters/Parameters.ino` for ten HX711 modules in a 2×5 grid, connected
@@ -41,21 +60,16 @@ them while parsing measurements. Shared-clock acquisition is implemented in
 the optimized sketch; ten independent `HX711::read_average()` calls should
 not be used with a shared SCK line.
 
-Compile and upload with the ESP32 board FQBN installed on your system:
-
-```bash
-arduino-cli compile --fqbn esp32:esp32:esp32 FaRMv1.0/FaRMv1.0.ino
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32 FaRMv1.0/FaRMv1.0.ino
-```
-
-For gathering data:
+Compile and upload the acquisition sketch:
 
 ```bash
 arduino-cli compile --fqbn esp32:esp32:esp32 Parameters/Parameters.ino
-arduino-cli upload -p /dev/ttyACM0 --fqbn esp32:esp32:esp32  Parameters/Parameters.ino
+arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 Parameters/Parameters.ino
 ```
 
-Capture CSV data with:
+Keep the platform unloaded when the logger starts. It sends `CONFIG`, then
+`START`; the board takes ten readings for tare before streaming. Capture data
+with:
 
 ```bash
 python3 logger.py \
@@ -74,23 +88,10 @@ for a fall-state example and press Enter. Frames collected during that timed
 session are also written to `training_measurements.csv` as raw signed
 tare-corrected readings, with the label and session id. Between sessions, plot
 data continues to be recorded but is not added to the labeled training file.
-Enter `end` to stop. Keep the sensors unloaded when logging starts so the
-initial tare is valid.
+Enter `end` to stop. Both output files are overwritten at the start of each
+logger run, so rename or copy them before starting another recording.
 
-If inside venv:
-
-```bash
-python logger.py \
-  --port /dev/ttyUSB0 \
-  --clock-pin 15 \
-  --dout-pins 16 17 5 18 21 22 33 25 26 27 \
-  --output sensor_log.csv \
-  --training-output training_measurements.csv \
-  --labeled-sessions \
-  --session-seconds 5
-```
-
-For the plot run live from the csv:
+In another terminal, view the latest readings as a live heatmap:
 
 ```bash
 python3 plot.py --watch
@@ -100,21 +101,38 @@ python3 plot.py --watch
 and `hx1` through `hx10`; it remains the source for `plot.py`.
 `training_measurements.csv` contains only labeled samples, in the same raw
 sensor-value style as the old logger, with `label` and `session_id` columns
-added. It does not clamp negative readings or calculate features. Preprocess
-the signed `hx1` through `hx10` values offline before training.
+added. The logger does not clamp readings or calculate features. The training
+notebooks preprocess the signed `hx1` through `hx10` values.
 
 ## Experimental pressure-distribution classifier
 
-`New/New.ino` is the detection-only sketch. It reuses the synchronized
-10-channel acquisition, runtime `CONFIG` pins and tare command; it has no
-label or data-collection mode. Both sketches emit signed tare-corrected
-HX711 counts (`reading - tareOffset`) without scale, polarity, or negative
-value preprocessing. Keep the platform unloaded during tare. In `New.ino`,
-frames with any negative or non-finite reading are marked invalid for
-classification (`valid=0`, `predicted_class=-1`); the signed sensor readings
-are still printed unchanged. Preprocess the raw measurements later as needed.
-The zero classifier coefficients are placeholders, so predictions from valid
-frames are not trained.
+`New/New.ino` is a configurable detector and diagnostic-output sketch. It
+shares the `CONFIG`, `TARE`, `START`, and `STOP` serial protocol with
+`Parameters/Parameters.ino`, but has no labeling or data-collection mode. Its
+`DETECT` rows contain tare-corrected signed readings and calculated features.
+The feature helper requires non-negative finite inputs, so a frame containing
+a negative or non-finite reading is invalid for classification even though
+the signed readings are still printed unchanged. Keep the platform unloaded
+during tare.
+
+The classifier in this sketch has two zero-valued placeholder weights. Its
+predictions are not trained until those values are replaced with a fitted
+model. For two-feature training, use `Classifier training.ipynb`; for the
+three-feature model used by the fixed-pin detector below, use
+`Classifier training_3_var.ipynb`. Both notebooks contain machine-specific
+input paths: change them to the path of your `training_measurements.csv`
+before running. The notebooks compute features from absolute sensor readings;
+the logger itself only records raw data.
+
+The notebooks standardize features before fitting. `New/New.ino` applies its
+weights directly to the unstandardized `effectiveSensors` and
+`centerDistanceGridUnits` values. Convert the fitted model to raw-feature
+coefficients (or implement the same standardization in the sketch) before
+copying coefficients into the firmware. For a standardized model
+`z_i = (x_i - mean_i) / std_i`, convert each weight with
+`weight_raw_i = weight_scaled_i / std_i` and the bias with
+`bias_raw = bias_scaled - sum(weight_scaled_i * mean_i / std_i)`. Do not copy
+standardized weights directly.
 
 Compile and upload the new sketch:
 
@@ -123,38 +141,24 @@ arduino-cli compile --fqbn esp32:esp32:esp32 New/New.ino
 arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 New/New.ino
 ```
 
-Upload `Parameters/Parameters.ino` and use `logger.py --labeled-sessions` to
-collect both CSVs. The logger labels samples on the host, saves all sensor
-readings for plotting, and calculates `N_eff` and `centers_dist` for training.
-After training, upload `New/New.ino`; it only acquires pressure data and
-predicts a class.
-
-The logistic-regression coefficients are zero placeholders and must be trained
-from labeled experimental data before interpreting predictions. The sigmoid
-uses two inputs, `N_eff` and `centers_dist` (distance in sensor-grid units):
+Before starting acquisition, open the board's serial monitor at 115200 baud
+and send the runtime configuration and start commands, or run `logger.py`,
+which sends these automatically:
 
 ```text
-P_fall = sigmoid(b + w1 * N_eff + w2 * centers_dist)
+CONFIG 15 16 17 5 18 21 22 33 25 26 27
+START
 ```
 
-Thus the model has three trained coefficients: bias `b`, weight `w1`, and
-weight `w2` (not two total coefficients). Fit against the `label` column using
-the existing `Classifier training.ipynb` or scikit-learn. Evaluate with
-held-out `session_id` groups rather than randomly splitting adjacent frames.
-First preprocess the raw `hx1` through `hx10` readings to calculate the two
-features. Then, after loading the processed data into a pandas DataFrame `df`:
+The two-feature classifier uses effective sensor count (`N_eff`) and
+two-center distance in grid units. The three-feature classifier additionally
+uses spatial anisotropy. `two_cluster_error_normalized` and
+`cluster_force_ratio` are reported as diagnostics, not inputs to either model.
+Evaluate models with held-out `session_id` groups rather than randomly
+splitting adjacent frames to avoid putting nearly identical neighboring
+measurements in both training and test sets.
 
-```text
-X = df[["Neff", "centers_dist"]]
-y = df["label"]
-```
-
-`E2_norm` and `R` are still calculated and printed by the detector for
-inspection, but they are not inputs to this two-feature sigmoid. Do not assume
-all falls or standing postures have one pressure shape.
-
-Run the host-side synthetic checks against the same feature implementation
-before connecting real sensors:
+Run the host-side feature tests for `New/pressure_features.h`:
 
 ```bash
 g++ -std=c++11 -Wall -Wextra -Werror \
@@ -162,24 +166,41 @@ g++ -std=c++11 -Wall -Wextra -Werror \
 /tmp/pressure_features_test
 ```
 
-The tests print and check two separated equal loads, two close equal loads, a
-broad five-sensor region, a dominant load with a small secondary load, uniform
-force across all ten sensors, zero force, and invalid readings.
+The test cases cover separated and close loads, a broad region, a dominant
+load, uniform force, zero force, and invalid readings. These tests exercise
+the helper used by `New/New.ino`, not the separate updated helper used by
+`new_updated/new_updated.ino`.
+
+Run the Python tests for the fall-probability plot with:
+
+```bash
+python -m unittest discover -s tests
+```
 
 ## Fixed-pin fall detector
 
 `new_updated/new_updated.ino` uses clock GPIO 15 and DOUT GPIOs
 16, 17, 5, 18, 21, 22, 33, 25, 26, and 27, in sensor order. It configures
-these fixed pins on boot, waits one second, tares using ten readings, then
-starts monitoring immediately after a successful tare. Keep the platform
-empty during tare. No serial `CONFIG`, `TARE`, or `START` commands are needed;
-during monitoring, each measurement prints `FALLEN,<percentage>%` or
-`NOT_FALLEN,<percentage>%`, where the percentage is the current sigmoid fall
-probability. At least one tare-corrected sensor must exceed 20,000 counts in
-magnitude to enable fall detection; below that threshold it prints
-`NOT_FALLEN,0.00%` and clears the fall state. Invalid feature readings print
-`N/A` instead of a percentage. A confirmed fall returns to `NOT_FALLEN` after
-six seconds without fall evidence.
+these fixed pins on boot, waits one second, takes ten tare readings, then
+starts monitoring after a successful tare. Keep the platform empty during
+tare. No serial `CONFIG`, `TARE`, or `START` commands are needed.
+
+Fall detection is enabled when any tare-corrected sensor magnitude exceeds
+30,000 counts. Otherwise the board prints `NOT_FALLEN,0.00%` and clears its
+detection state. The feature helper uses absolute magnitudes and currently has
+no noise deadband. The classifier combines effective sensor count, two-center
+distance, and spatial anisotropy; its weights in the sketch are experimental
+and should be validated against your own labeled sessions.
+
+The classifier probability is smoothed with an exponential moving average
+(lambda 0.3) for decisions. A fall is confirmed after the smoothed probability
+stays at or above 60% for 10 seconds, and the confirmed state clears after
+three seconds without fall evidence. Serial output is
+`FALLEN,<percentage>%` or `NOT_FALLEN,<percentage>%`; the printed percentage
+is the current, unsmoothed probability. Invalid feature readings print `N/A`.
+The sketch also attempts to send a Telegram alert when a fall is confirmed;
+configure valid network and notification settings locally if you use that
+integration.
 
 ```bash
 arduino-cli compile --fqbn esp32:esp32:esp32 new_updated
@@ -190,23 +211,21 @@ arduino-cli monitor -p /dev/ttyUSB0 --config baudrate=115200
 If tare fails, the sketch prints `ERR,TARE_NOT_READY` and does not start
 monitoring.
 
-Plot the board's live fall probability and confirmed six-second fall intervals
+Plot the board's live fall probability and observed confirmed-fall intervals
 with:
 
 ```bash
 python3 fall_probability_plot.py --port /dev/ttyUSB0 --baud 115200
 ```
 
-The plot uses host receive time because `FALLEN,<percentage>%` and
-`NOT_FALLEN,<percentage>%` do not include timestamps. Its red dashed line marks
-the 40% threshold. A continuous probability at or above 40% is marked from its
-start to the `FALLEN` confirmation once it lasts at least six seconds; the
-confirmation boundary is the darker vertical line. `N/A` or a value below 40%
-breaks the continuous interval. Close the plot or press Ctrl+C to stop.
+The plot uses host receive time because the status lines contain no timestamp.
+Its red dashed line marks 60%. A continuous probability at or above 60% is
+marked from its start when the board reports `FALLEN` after at least ten
+seconds; the confirmation boundary is the darker vertical line. `N/A` or a
+value below 60% breaks the interval. Received samples are also written to
+`prob.csv` in the current directory. Close the plot or press Ctrl+C to stop.
 
-## Existing Arduino commands
-
-To move into the Python environment: `source venv/bin/activate`.
+## Windows/WSL USB passthrough
 
 For device connection on Windows to WSL:
 
@@ -217,7 +236,9 @@ For device connection on Windows to WSL:
 5. Verify inside WSL: `lsusb`
 6. Detach: `usbipd detach --busid 'busid'`
 
-## Connection to board
+## Hardware connection
 
-Disconnect everything except power and ground while configuring the pins.
-Connect the HX711 modules after sending the serial configuration command.
+Connect all HX711 modules to the shared clock GPIO and connect each DOUT to
+its configured GPIO in row-major sensor order. Ensure the ESP32 and HX711
+modules share ground. Keep the platform unloaded whenever a sketch performs
+its tare.
