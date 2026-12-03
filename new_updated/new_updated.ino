@@ -1,13 +1,32 @@
 #include <Arduino.h>
 #include <math.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 
 #include "pressure_features_update.h"
+
+const char* BOT_TOKEN = "9095734740:AAGqSVA9ldx8EPQiN3qZCCGdIF-dPybVZxU";
+const char* CHAT_ID = "496864303";
+const char* WIFI_SSID = "wifi";
+const char* WIFI_PASSWORD = "pw";
+
+void sendTelegram(const String& text) {
+  if (WiFi.status() != WL_CONNECTED) Serial.println("WiFi not connected, cannot send Telegram message.");
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, "https://api.telegram.org/bot" + String(BOT_TOKEN) +
+                     "/sendMessage?chat_id=" + CHAT_ID + "&text=" + text);
+  http.GET();
+  http.end();
+}
 
 constexpr int N_SENSORS = pressure::SENSOR_COUNT;
 constexpr int SERIAL_BAUD = 115200;
 constexpr int TARE_SAMPLES = 10;
 constexpr int CLOCK_PIN = 15;
-constexpr unsigned long FALL_PERSISTENCE_MS = 6000UL;
+constexpr unsigned long FALL_PERSISTENCE_MS = 10000UL;
 constexpr unsigned long STAND_PERSISTENCE_MS = 3000UL;
 constexpr unsigned long STARTUP_DELAY_MS = 1000UL;
 
@@ -25,7 +44,7 @@ int32_t readings[N_SENSORS];
 int32_t tareOffsets[N_SENSORS];
 
 constexpr int KMEANS_MAX_ITERATIONS = 20;
-constexpr float OCCUPANCY_THRESHOLD_COUNTS = 20000.0f;
+constexpr float OCCUPANCY_THRESHOLD_COUNTS = 30000.0f;
 
 // Readings with |value| below this (in ADC counts, after tare) are set to 0.
 // Set it just above the noise floor of your sensors. 0 disables the deadband.
@@ -35,18 +54,18 @@ constexpr float NOISE_THRESHOLD_COUNTS = 0.0f;
 //   u = b + w_N * N_eff + w_d * d + w_A * spatial_anisotropy
 //   P = 1 / (1 + e^-u)
 // The anisotropy weight is a placeholder until trained with labeled data.
-constexpr float CLASSIFIER_BIAS = -0.0245f;
-constexpr float WEIGHT_EFFECTIVE_SENSORS = -0.2337f;
-constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = -0.0992f;
-constexpr float WEIGHT_SPATIAL_ANISOTROPY = 0.9057f;
+constexpr float CLASSIFIER_BIAS = -2.2906f;
+constexpr float WEIGHT_EFFECTIVE_SENSORS = 0.3064f;
+constexpr float WEIGHT_CENTER_DISTANCE_GRID_UNITS = -1.2431f;
+constexpr float WEIGHT_SPATIAL_ANISOTROPY = 5.9839f;
 constexpr bool ENABLE_FEATURE_EFFECTIVE_SENSORS = true;
 constexpr bool ENABLE_FEATURE_CENTER_DISTANCE = true;
 constexpr bool ENABLE_FEATURE_SPATIAL_ANISOTROPY = true;
 
 // Smoothing and decision parameters (calibrate experimentally).
 // EMA: P_bar_k = lambda * P_k + (1 - lambda) * P_bar_(k-1). lambda = 1 disables it.
-constexpr float SMOOTHING_LAMBDA = 0.2f;
-constexpr float THRESHOLD = 0.4f;  // classify fall when P_bar >= THRESHOLD
+constexpr float SMOOTHING_LAMBDA = 0.3f;
+constexpr float THRESHOLD = 0.6f;  // classify fall when P_bar >= THRESHOLD
 
 float smoothedProbability = NAN;
 bool smoothedInitialized = false;
@@ -57,6 +76,8 @@ const pressure::FeatureConfig FEATURE_CONFIG = {KMEANS_MAX_ITERATIONS,
 bool readAllSensors();
 bool averageReadings(float averages[N_SENSORS]);
 bool performTare();
+void calibrateMeasurements(float forces[N_SENSORS]);
+bool hasOccupant(const float forces[N_SENSORS]);
 
 void printError(const char *reason) {
   Serial.print("ERR,");
@@ -73,6 +94,8 @@ void configurePins() {
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   configurePins();
   delay(STARTUP_DELAY_MS);
   if (!performTare()) {
@@ -213,8 +236,7 @@ void updateSmoothedProbability(bool valid, float probability) {
     smoothedProbability = probability;
     smoothedInitialized = true;
   } else {
-    smoothedProbability = SMOOTHING_LAMBDA * probability +
-                          (1.0f - SMOOTHING_LAMBDA) * smoothedProbability;
+    smoothedProbability = SMOOTHING_LAMBDA * probability + (1.0f - SMOOTHING_LAMBDA) * smoothedProbability;
   }
 }
 
@@ -322,4 +344,8 @@ void loop() {
   pressure::calculateFeatures(unfilteredForces, forces, FEATURE_CONFIG,
                               features);
   printClassificationResults(features);
+  if (fallConfirmed) {
+  sendTelegram("Fall%20Detected");   // %20 = space in a URL
+  fallConfirmed = 0;                 // reset so it sends only once
+  }
 }

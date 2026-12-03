@@ -190,6 +190,20 @@ arduino-cli monitor -p /dev/ttyUSB0 --config baudrate=115200
 If tare fails, the sketch prints `ERR,TARE_NOT_READY` and does not start
 monitoring.
 
+Plot the board's live fall probability and confirmed six-second fall intervals
+with:
+
+```bash
+python3 fall_probability_plot.py --port /dev/ttyUSB0 --baud 115200
+```
+
+The plot uses host receive time because `FALLEN,<percentage>%` and
+`NOT_FALLEN,<percentage>%` do not include timestamps. Its red dashed line marks
+the 40% threshold. A continuous probability at or above 40% is marked from its
+start to the `FALLEN` confirmation once it lasts at least six seconds; the
+confirmation boundary is the darker vertical line. `N/A` or a value below 40%
+breaks the continuous interval. Close the plot or press Ctrl+C to stop.
+
 ## Existing Arduino commands
 
 To move into the Python environment: `source venv/bin/activate`.
