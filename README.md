@@ -104,7 +104,7 @@ sensor-value style as the old logger, with `label` and `session_id` columns
 added. The logger does not clamp readings or calculate features. The training
 notebooks preprocess the signed `hx1` through `hx10` values.
 
-## Experimental pressure-distribution classifier
+## Experimental pressure-distribution classifier (obsolete version)
 
 `New/New.ino` is a configurable detector and diagnostic-output sketch. It
 shares the `CONFIG`, `TARE`, `START`, and `STOP` serial protocol with
