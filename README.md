@@ -189,8 +189,7 @@ Fall detection is enabled when any tare-corrected sensor magnitude exceeds
 30,000 counts. Otherwise the board prints `NOT_FALLEN,0.00%` and clears its
 detection state. The feature helper uses absolute magnitudes and currently has
 no noise deadband. The classifier combines effective sensor count, two-center
-distance, and spatial anisotropy; its weights in the sketch are experimental
-and should be validated against your own labeled sessions.
+distance, and spatial anisotropy; its weights in the sketch are experimental.
 
 The classifier probability is smoothed with an exponential moving average
 (lambda 0.3) for decisions. A fall is confirmed after the smoothed probability
